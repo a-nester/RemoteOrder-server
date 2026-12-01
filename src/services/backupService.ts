@@ -1,13 +1,16 @@
 import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
-import { exec } from 'child_process';
+import https from 'https';
+import crypto from 'crypto';
+import { execFile } from 'child_process';
 import util from 'util';
 import pool from '../db.js';
 
-const execAsync = util.promisify(exec);
+const execFileAsync = util.promisify(execFile);
 
 const BACKUP_DIR = path.join(process.cwd(), 'backups');
+const TELEGRAM_MAX_FILE_BYTES = 50 * 1024 * 1024; // Telegram Bot API 50 MB limit
 
 // Ensure local backup directory exists
 if (!fs.existsSync(BACKUP_DIR)) {
@@ -18,30 +21,167 @@ export interface BackupFileInfo {
   filename: string;
   size: number;
   createdAt: string;
+  telegramSent?: boolean;
+  telegramError?: string;
 }
+
+export interface TelegramSendResult {
+  sent: boolean;
+  error?: string;
+}
+
+const formatBytes = (bytes: number): string => {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+};
 
 export const BackupService = {
   /**
-   * Generates a SQL dump of the database, compresses it, and saves it BOTH
-   * to local disk AND to the persistent PostgreSQL table "DatabaseBackup".
+   * Sends a backup buffer to a configured Telegram chat/channel via Bot API (sendDocument).
+   * Requires TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID environment variables.
+   * Optional: TELEGRAM_THREAD_ID for forum topic messages.
+   */
+  sendToTelegram: async (
+    filename: string,
+    fileBuffer: Buffer,
+    caption: string
+  ): Promise<TelegramSendResult> => {
+    const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+    const chatId = process.env.TELEGRAM_CHAT_ID?.trim();
+    const threadId = process.env.TELEGRAM_THREAD_ID?.trim();
+
+    if (!botToken || !chatId) {
+      console.log('ℹ️ Telegram backup delivery skipped (TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not configured).');
+      return { sent: false, error: 'Telegram not configured' };
+    }
+
+    if (fileBuffer.length > TELEGRAM_MAX_FILE_BYTES) {
+      const msg = `Backup size (${formatBytes(fileBuffer.length)}) exceeds Telegram Bot API 50 MB limit`;
+      console.error(`❌ ${msg}`);
+      return { sent: false, error: msg };
+    }
+
+    const boundary = `----RemoteOrderBackup${crypto.randomBytes(12).toString('hex')}`;
+    const chunks: Buffer[] = [];
+
+    const appendField = (name: string, value: string) => {
+      chunks.push(
+        Buffer.from(
+          `--${boundary}\r\n` +
+            `Content-Disposition: form-data; name="${name}"\r\n\r\n` +
+            `${value}\r\n`,
+          'utf-8'
+        )
+      );
+    };
+
+    appendField('chat_id', chatId);
+    appendField('caption', caption);
+    if (threadId) {
+      appendField('message_thread_id', threadId);
+    }
+
+    chunks.push(
+      Buffer.from(
+        `--${boundary}\r\n` +
+          `Content-Disposition: form-data; name="document"; filename="${filename}"\r\n` +
+          `Content-Type: application/gzip\r\n\r\n`,
+        'utf-8'
+      )
+    );
+    chunks.push(fileBuffer);
+    chunks.push(Buffer.from(`\r\n--${boundary}--\r\n`, 'utf-8'));
+
+    const body = Buffer.concat(chunks);
+
+    return new Promise<TelegramSendResult>((resolve) => {
+      const req = https.request(
+        {
+          hostname: 'api.telegram.org',
+          port: 443,
+          path: `/bot${botToken}/sendDocument`,
+          method: 'POST',
+          headers: {
+            'Content-Type': `multipart/form-data; boundary=${boundary}`,
+            'Content-Length': body.length,
+          },
+          timeout: 60_000,
+        },
+        (res) => {
+          const responseChunks: Buffer[] = [];
+          res.on('data', (chunk: Buffer) => responseChunks.push(chunk));
+          res.on('end', () => {
+            const rawResponse = Buffer.concat(responseChunks).toString('utf-8');
+            try {
+              const parsed = JSON.parse(rawResponse);
+              if (res.statusCode === 200 && parsed.ok) {
+                console.log(`✅ Backup ${filename} (${formatBytes(fileBuffer.length)}) sent to Telegram.`);
+                resolve({ sent: true });
+              } else {
+                const errMsg = parsed.description || `HTTP ${res.statusCode}`;
+                console.error(`❌ Telegram sendDocument failed: ${errMsg}`);
+                resolve({ sent: false, error: errMsg });
+              }
+            } catch {
+              const errMsg = `HTTP ${res.statusCode}: ${rawResponse.slice(0, 200)}`;
+              console.error(`❌ Telegram sendDocument invalid response: ${errMsg}`);
+              resolve({ sent: false, error: errMsg });
+            }
+          });
+        }
+      );
+
+      req.on('timeout', () => {
+        req.destroy();
+        const errMsg = 'Telegram upload timed out after 60s';
+        console.error(`❌ ${errMsg}`);
+        resolve({ sent: false, error: errMsg });
+      });
+
+      req.on('error', (err) => {
+        console.error('❌ Telegram upload request error:', err);
+        resolve({ sent: false, error: err.message });
+      });
+
+      req.write(body);
+      req.end();
+    });
+  },
+
+  /**
+   * Generates a compressed SQL dump of the database, saves it to local disk,
+   * and sends a copy to Telegram (if configured).
+   * Never stores backup blobs inside PostgreSQL to avoid DB bloat and recursion.
    */
   createBackup: async (): Promise<BackupFileInfo> => {
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
     const filename = `backup_${timestamp}.sql.gz`;
     const filePath = path.join(BACKUP_DIR, filename);
 
-    // Try pg_dump first if available, fallback to node-pg sql dumper
+    // Ensure local backup directory exists
+    if (!fs.existsSync(BACKUP_DIR)) {
+      fs.mkdirSync(BACKUP_DIR, { recursive: true });
+    }
+
+    // Try pg_dump first via execFile (no shell, so quotes around "DatabaseBackup" are preserved!)
     let sqlDumpContent = '';
     const dbUrl = process.env.DATABASE_URL;
 
     try {
       if (dbUrl) {
-        // Exclude DatabaseBackup to prevent dumping old backups recursively
-        const { stdout } = await execAsync(`pg_dump --exclude-table="DatabaseBackup" "${dbUrl}"`, { maxBuffer: 50 * 1024 * 1024 });
+        const { stdout } = await execFileAsync(
+          'pg_dump',
+          ['--exclude-table=public."DatabaseBackup"', dbUrl],
+          { maxBuffer: 100 * 1024 * 1024 }
+        );
         sqlDumpContent = stdout;
       }
     } catch (e) {
-      console.warn('pg_dump binary unavailable or failed, using native Node fallback dumper...');
+      console.warn(
+        'pg_dump binary unavailable or failed, using native Node fallback dumper...',
+        e instanceof Error ? e.message : String(e)
+      );
     }
 
     if (!sqlDumpContent) {
@@ -57,26 +197,23 @@ export const BackupService = {
     const stats = fs.statSync(filePath);
     const createdAt = new Date().toISOString();
 
-    // Persist in PostgreSQL "DatabaseBackup" table for 100% durability across server redeploys
-    try {
-      await pool.query(
-        `INSERT INTO "DatabaseBackup" ("filename", "size", "fileData", "createdAt")
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT ("filename") DO UPDATE SET "fileData" = EXCLUDED."fileData", "size" = EXCLUDED."size"`,
-        [filename, stats.size, compressedBuffer, createdAt]
-      );
-    } catch (dbErr) {
-      console.error('Failed to persist backup into PostgreSQL DatabaseBackup table:', dbErr);
-    }
+    // Deliver copy to Telegram (non-blocking for local backup availability)
+    const caption = `📦 RemoteOrder DB Backup\n📅 ${createdAt.replace('T', ' ').slice(0, 19)} UTC\n💾 ${formatBytes(stats.size)}`;
+    const tgResult = await BackupService.sendToTelegram(filename, compressedBuffer, caption);
 
-    // Run retention cleanup (keep top 7 backups)
+    // Run local disk retention cleanup (keep latest 7 backups)
     await BackupService.cleanupOldBackups(7);
 
-    return {
+    const result: BackupFileInfo = {
       filename,
       size: stats.size,
-      createdAt
+      createdAt,
+      telegramSent: tgResult.sent,
     };
+    if (tgResult.error) {
+      result.telegramError = tgResult.error;
+    }
+    return result;
   },
 
   /**
@@ -87,10 +224,10 @@ export const BackupService = {
     try {
       let dump = `-- RemoteOrder PostgreSQL Database Dump\n-- Date: ${new Date().toISOString()}\n\n`;
 
-      // Get all user tables except DatabaseBackup to avoid recursion
+      // Get all user tables except DatabaseBackup
       const tablesRes = await client.query(`
-        SELECT table_name 
-        FROM information_schema.tables 
+        SELECT table_name
+        FROM information_schema.tables
         WHERE table_schema = 'public' AND table_type = 'BASE TABLE' AND table_name != 'DatabaseBackup'
         ORDER BY table_name;
       `);
@@ -104,17 +241,20 @@ export const BackupService = {
         if (dataRes.rows.length === 0) continue;
 
         const columns = Object.keys(dataRes.rows[0]);
-        const colNames = columns.map(c => `"${c}"`).join(', ');
+        const colNames = columns.map((c) => `"${c}"`).join(', ');
 
         for (const dataRow of dataRes.rows) {
-          const values = columns.map(col => {
-            const val = dataRow[col];
-            if (val === null || val === undefined) return 'NULL';
-            if (typeof val === 'number' || typeof val === 'boolean') return val;
-            if (val instanceof Date) return `'${val.toISOString()}'`;
-            if (typeof val === 'object') return `'${JSON.stringify(val).replace(/'/g, "''")}'::jsonb`;
-            return `'${String(val).replace(/'/g, "''")}'`;
-          }).join(', ');
+          const values = columns
+            .map((col) => {
+              const val = dataRow[col];
+              if (val === null || val === undefined) return 'NULL';
+              if (typeof val === 'number' || typeof val === 'boolean') return val;
+              if (val instanceof Date) return `'${val.toISOString()}'`;
+              if (Buffer.isBuffer(val)) return `'\\x${val.toString('hex')}'::bytea`;
+              if (typeof val === 'object') return `'${JSON.stringify(val).replace(/'/g, "''")}'::jsonb`;
+              return `'${String(val).replace(/'/g, "''")}'`;
+            })
+            .join(', ');
 
           dump += `INSERT INTO "${tableName}" (${colNames}) VALUES (${values}) ON CONFLICT DO NOTHING;\n`;
         }
@@ -128,113 +268,68 @@ export const BackupService = {
   },
 
   /**
-   * Lists all existing backup files from PostgreSQL "DatabaseBackup" table (primary)
-   * and local disk (fallback).
+   * Lists all existing backup files from local disk.
    */
   listBackups: async (): Promise<BackupFileInfo[]> => {
-    const backupMap = new Map<string, BackupFileInfo>();
+    const backups: BackupFileInfo[] = [];
 
-    // 1. Fetch persistent backups from PostgreSQL DatabaseBackup table
-    try {
-      const dbRes = await pool.query(
-        `SELECT "filename", "size", "createdAt" FROM "DatabaseBackup" ORDER BY "createdAt" DESC`
-      );
-      for (const row of dbRes.rows) {
-        backupMap.set(row.filename, {
-          filename: row.filename,
-          size: Number(row.size),
-          createdAt: new Date(row.createdAt).toISOString()
-        });
-      }
-    } catch (dbErr) {
-      console.warn('Could not list backups from DatabaseBackup table:', dbErr);
-    }
-
-    // 2. Combine with local disk backups if any exist
     if (fs.existsSync(BACKUP_DIR)) {
       const files = fs.readdirSync(BACKUP_DIR);
       for (const file of files) {
         if (file.endsWith('.sql.gz') || file.endsWith('.sql')) {
-          if (!backupMap.has(file)) {
-            const filePath = path.join(BACKUP_DIR, file);
-            const stats = fs.statSync(filePath);
-            backupMap.set(file, {
-              filename: file,
-              size: stats.size,
-              createdAt: stats.mtime.toISOString()
-            });
-          }
+          const filePath = path.join(BACKUP_DIR, file);
+          const stats = fs.statSync(filePath);
+          backups.push({
+            filename: file,
+            size: stats.size,
+            createdAt: stats.mtime.toISOString(),
+          });
         }
       }
     }
 
-    return Array.from(backupMap.values()).sort(
+    return backups.sort(
       (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
     );
   },
 
   /**
-   * Deletes a backup file from both PostgreSQL table AND local disk cache.
+   * Deletes a backup file from local disk cache.
    */
   deleteBackup: async (filename: string): Promise<boolean> => {
     const safeFilename = path.basename(filename);
-    let deleted = false;
-
-    // Delete from DB table
-    try {
-      const res = await pool.query(`DELETE FROM "DatabaseBackup" WHERE "filename" = $1`, [safeFilename]);
-      if (res.rowCount && res.rowCount > 0) deleted = true;
-    } catch (dbErr) {
-      console.error('Failed to delete backup from DB table:', dbErr);
-    }
-
-    // Delete from local disk
     const filePath = path.join(BACKUP_DIR, safeFilename);
+
     if (fs.existsSync(filePath)) {
       fs.unlinkSync(filePath);
-      deleted = true;
+      return true;
     }
 
-    return deleted;
+    return false;
   },
 
   /**
-   * Returns the file path or restores file from DB table to local disk cache for download.
+   * Returns the local file path for downloading a backup.
    */
   getBackupFilePath: async (filename: string): Promise<string | null> => {
     const safeFilename = path.basename(filename);
     const filePath = path.join(BACKUP_DIR, safeFilename);
 
-    // If exists on local disk, return immediately
     if (fs.existsSync(filePath)) {
       return filePath;
-    }
-
-    // Otherwise, fetch binary buffer from DB table and recreate local cache file
-    try {
-      const res = await pool.query(
-        `SELECT "fileData" FROM "DatabaseBackup" WHERE "filename" = $1`,
-        [safeFilename]
-      );
-      if (res.rows.length > 0 && res.rows[0].fileData) {
-        fs.writeFileSync(filePath, res.rows[0].fileData);
-        return filePath;
-      }
-    } catch (e) {
-      console.error('Failed to retrieve backup file from database:', e);
     }
 
     return null;
   },
 
   /**
-   * Cleans up old backups beyond retainDays (default 7 days).
+   * Cleans up old local disk backups beyond retainCount (default 7 files).
    */
-  cleanupOldBackups: async (retainDays = 7): Promise<number> => {
+  cleanupOldBackups: async (retainCount = 7): Promise<number> => {
     const backups = await BackupService.listBackups();
-    if (backups.length <= retainDays) return 0;
+    if (backups.length <= retainCount) return 0;
 
-    const toDelete = backups.slice(retainDays);
+    const toDelete = backups.slice(retainCount);
     let deletedCount = 0;
 
     for (const b of toDelete) {
@@ -243,15 +338,6 @@ export const BackupService = {
       }
     }
 
-    // Reclaim disk space from deleted TOAST chunks immediately
-    if (deletedCount > 0) {
-      try {
-        await pool.query('VACUUM FULL "DatabaseBackup";');
-      } catch (vacErr) {
-        console.warn('Could not run VACUUM FULL on DatabaseBackup table:', vacErr);
-      }
-    }
-
     return deletedCount;
-  }
+  },
 };
