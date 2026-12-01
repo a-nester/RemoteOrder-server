@@ -30,6 +30,13 @@ export interface TelegramSendResult {
   error?: string;
 }
 
+export interface TelegramBackupSettings {
+  telegramBotToken: string;
+  telegramChatId: string;
+  configured: boolean;
+  updatedAt: string | null;
+}
+
 const formatBytes = (bytes: number): string => {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -38,8 +45,82 @@ const formatBytes = (bytes: number): string => {
 
 export const BackupService = {
   /**
+   * Reads Telegram backup settings from PostgreSQL "BackupSettings" table,
+   * falling back to TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID environment variables.
+   */
+  getTelegramSettings: async (): Promise<TelegramBackupSettings> => {
+    let dbToken = '';
+    let dbChatId = '';
+    let updatedAt: string | null = null;
+
+    try {
+      const res = await pool.query(
+        `SELECT "telegramBotToken", "telegramChatId", "updatedAt"
+         FROM "BackupSettings"
+         WHERE "id" = 'telegram'`
+      );
+      if (res.rows.length > 0) {
+        dbToken = (res.rows[0].telegramBotToken || '').trim();
+        dbChatId = (res.rows[0].telegramChatId || '').trim();
+        updatedAt = res.rows[0].updatedAt ? new Date(res.rows[0].updatedAt).toISOString() : null;
+      }
+    } catch (err) {
+      console.warn('Could not read BackupSettings table, falling back to env vars:', err);
+    }
+
+    const telegramBotToken = dbToken || (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+    const telegramChatId = dbChatId || (process.env.TELEGRAM_CHAT_ID || '').trim();
+
+    return {
+      telegramBotToken,
+      telegramChatId,
+      configured: Boolean(telegramBotToken && telegramChatId),
+      updatedAt,
+    };
+  },
+
+  /**
+   * Saves Telegram backup settings to PostgreSQL "BackupSettings" table.
+   */
+  saveTelegramSettings: async (
+    telegramBotToken: string,
+    telegramChatId: string
+  ): Promise<TelegramBackupSettings> => {
+    const cleanToken = (telegramBotToken || '').trim();
+    const cleanChatId = (telegramChatId || '').trim();
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS "BackupSettings" (
+        "id" VARCHAR(50) PRIMARY KEY,
+        "telegramBotToken" TEXT NOT NULL DEFAULT '',
+        "telegramChatId" VARCHAR(100) NOT NULL DEFAULT '',
+        "updatedAt" TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+      );
+    `);
+
+    const res = await pool.query(
+      `INSERT INTO "BackupSettings" ("id", "telegramBotToken", "telegramChatId", "updatedAt")
+       VALUES ('telegram', $1, $2, NOW())
+       ON CONFLICT ("id") DO UPDATE
+       SET "telegramBotToken" = EXCLUDED."telegramBotToken",
+           "telegramChatId" = EXCLUDED."telegramChatId",
+           "updatedAt" = NOW()
+       RETURNING "telegramBotToken", "telegramChatId", "updatedAt"`,
+      [cleanToken, cleanChatId]
+    );
+
+    const row = res.rows[0];
+    return {
+      telegramBotToken: row.telegramBotToken,
+      telegramChatId: row.telegramChatId,
+      configured: Boolean(row.telegramBotToken && row.telegramChatId),
+      updatedAt: row.updatedAt ? new Date(row.updatedAt).toISOString() : new Date().toISOString(),
+    };
+  },
+
+  /**
    * Sends a backup buffer to a configured Telegram chat/channel via Bot API (sendDocument).
-   * Requires TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID environment variables.
+   * Reads credentials from BackupSettings table (with fallback to env vars).
    * Optional: TELEGRAM_THREAD_ID for forum topic messages.
    */
   sendToTelegram: async (
@@ -47,8 +128,9 @@ export const BackupService = {
     fileBuffer: Buffer,
     caption: string
   ): Promise<TelegramSendResult> => {
-    const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
-    const chatId = process.env.TELEGRAM_CHAT_ID?.trim();
+    const settings = await BackupService.getTelegramSettings();
+    const botToken = settings.telegramBotToken;
+    const chatId = settings.telegramChatId;
     const threadId = process.env.TELEGRAM_THREAD_ID?.trim();
 
     if (!botToken || !chatId) {

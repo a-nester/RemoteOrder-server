@@ -29,6 +29,34 @@ router.post('/', async (req: AuthRequest, res: Response) => {
   }
 });
 
+// GET /api/admin/backups/telegram-settings - Get Telegram backup settings
+router.get('/telegram-settings', async (req: AuthRequest, res: Response) => {
+  try {
+    const settings = await BackupService.getTelegramSettings();
+    res.json({ success: true, data: settings });
+  } catch (error) {
+    console.error('Get Telegram backup settings error:', error);
+    res.status(500).json({ error: 'Failed to load Telegram backup settings' });
+  }
+});
+
+// PUT /api/admin/backups/telegram-settings - Save Telegram backup settings
+router.put('/telegram-settings', async (req: AuthRequest, res: Response) => {
+  try {
+    const { telegramBotToken, telegramChatId } = req.body || {};
+
+    if (typeof telegramBotToken !== 'string' || typeof telegramChatId !== 'string') {
+      return res.status(400).json({ error: 'telegramBotToken and telegramChatId must be strings' });
+    }
+
+    const settings = await BackupService.saveTelegramSettings(telegramBotToken, telegramChatId);
+    res.json({ success: true, message: 'Telegram settings saved successfully', data: settings });
+  } catch (error) {
+    console.error('Save Telegram backup settings error:', error);
+    res.status(500).json({ error: 'Failed to save Telegram backup settings' });
+  }
+});
+
 // GET /api/admin/backups/:filename/download - Download backup file
 router.get('/:filename/download', async (req: AuthRequest, res: Response) => {
   try {
