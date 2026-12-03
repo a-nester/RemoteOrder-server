@@ -186,6 +186,7 @@ import { up as addClientPriceRoundingValueMigration } from './migrations/126_add
 import { runMigration as addInventoryCountToProductBatchMigration } from './migrations/127_add_inventory_count_to_product_batch.js';
 import { runMigration as createRouteSheetTablesMigration } from './migrations/129_create_route_sheet_tables.js';
 import { runMigration as addBackupSettingsTableMigration } from './migrations/130_add_backup_settings_table.js';
+import { runMigration as addOfficialVatAndTtnFieldsMigration } from './migrations/131_add_official_vat_and_ttn_fields.js';
 
 const start = async () => {
   try {
@@ -236,6 +237,7 @@ const start = async () => {
     await addInventoryCountToProductBatchMigration();
     await createRouteSheetTablesMigration();
     await addBackupSettingsTableMigration();
+    await addOfficialVatAndTtnFieldsMigration();
 
 
     app.listen(Number(PORT), '0.0.0.0', () => {

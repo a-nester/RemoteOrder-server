@@ -75,20 +75,101 @@ router.get('/', userAuth, async (req, res) => {
     }
 });
 
+// Get TTN presets (saved drivers, vehicles, and last accounting number for fast input)
+router.get('/ttn-presets', userAuth, async (req, res) => {
+    try {
+        const [presetsRes, lastAccRes] = await Promise.all([
+            pool.query(`
+                SELECT "type", "value", "meta", "lastUsedAt"
+                FROM "TtnPreset"
+                ORDER BY "lastUsedAt" DESC
+                LIMIT 100
+            `),
+            pool.query(`
+                SELECT "accountingNumber"
+                FROM "Realization"
+                WHERE "accountingNumber" IS NOT NULL AND TRIM("accountingNumber") != ''
+                ORDER BY "updatedAt" DESC, "date" DESC
+                LIMIT 1
+            `),
+        ]);
+
+        const drivers = presetsRes.rows
+            .filter(r => r.type === 'driver')
+            .map(r => ({
+                value: r.value,
+                position: r.meta?.position || '',
+                lastUsedAt: r.lastUsedAt,
+            }));
+
+        const vehicles = presetsRes.rows
+            .filter(r => r.type === 'vehicle')
+            .map(r => ({
+                value: r.value,
+                length: r.meta?.length || '6',
+                width: r.meta?.width || '1.97',
+                height: r.meta?.height || '2.35',
+                transportType: r.meta?.transportType || 'міжміський',
+                lastUsedAt: r.lastUsedAt,
+            }));
+
+        res.json({
+            drivers,
+            vehicles,
+            lastAccountingNumber: lastAccRes.rows[0]?.accountingNumber || null,
+        });
+    } catch (error) {
+        console.error('Error fetching TTN presets:', error);
+        res.status(500).json({ message: 'Failed to load TTN presets' });
+    }
+});
+
 // Get Realization Details
 router.get('/:id', userAuth, async (req, res) => {
     const { id } = req.params;
     const user = (req as AuthRequest).user;
     try {
         let fetchSql = `
-            SELECT r.*, c.name as "counterpartyName", w.name as "warehouseName", 
-                   COALESCE(o.name, def_o.name) as "organizationName", 
-                   COALESCE(o.requisites, def_o.requisites) as "organizationRequisites"
+            SELECT r.*,
+                   c.name as "counterpartyName",
+                   c.address as "counterpartyAddress",
+                   c.phone as "counterpartyPhone",
+                   c.edrpou as "counterpartyEdrpou",
+                   c."defaultSalesType" as "counterpartyDefaultSalesType",
+                   w.name as "warehouseName",
+                   COALESCE(
+                       o.name,
+                       CASE WHEN r."salesType" = 'з ПДВ' OR c."defaultSalesType" = 'з ПДВ' THEN vat_o.name ELSE NULL END,
+                       def_o.name
+                   ) as "organizationName",
+                   COALESCE(
+                       NULLIF(o.requisites, '{}'::jsonb),
+                       CASE WHEN r."salesType" = 'з ПДВ' OR c."defaultSalesType" = 'з ПДВ' THEN NULLIF(vat_o.requisites, '{}'::jsonb) ELSE NULL END,
+                       def_o.requisites
+                   ) as "organizationRequisites",
+                   COALESCE(
+                       NULLIF(TRIM(o."fullDetails"), ''),
+                       CASE WHEN r."salesType" = 'з ПДВ' OR c."defaultSalesType" = 'з ПДВ' THEN NULLIF(TRIM(vat_o."fullDetails"), '') ELSE NULL END,
+                       def_o."fullDetails"
+                   ) as "organizationFullDetails"
             FROM "Realization" r
             LEFT JOIN "Counterparty" c ON r."counterpartyId" = c.id
             LEFT JOIN "Warehouse" w ON r."warehouseId" = w.id
             LEFT JOIN "Organization" o ON c."organizationId" = o.id
-            LEFT JOIN "Organization" def_o ON def_o."isDefault" = TRUE
+            LEFT JOIN LATERAL (
+                SELECT name, requisites, "fullDetails"
+                FROM "Organization"
+                WHERE "salesTypes" ? 'з ПДВ' OR LOWER(name) LIKE '%смакосир%'
+                ORDER BY "createdAt" ASC
+                LIMIT 1
+            ) vat_o ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT name, requisites, "fullDetails"
+                FROM "Organization"
+                WHERE "isDefault" = TRUE
+                ORDER BY "createdAt" ASC
+                LIMIT 1
+            ) def_o ON TRUE
             WHERE r.id = $1
         `;
         let values: any[] = [id];
@@ -108,7 +189,11 @@ router.get('/:id', userAuth, async (req, res) => {
         if ((realization.rowCount || 0) === 0) return res.status(404).json({ message: 'Realization not found or access denied' });
 
         const items = await pool.query(`
-            SELECT ri.*, p.name as "productName"
+            SELECT ri.*,
+                   p.name as "productName",
+                   COALESCE(p.unit, 'кг') as "unit",
+                   p.category as "category",
+                   COALESCE(p.weight, 0) as "weight"
             FROM "RealizationItem" ri
             LEFT JOIN "Product" p ON ri."productId" = p.id::text -- Cast for compatibility if product id is distinct type
             WHERE ri."realizationId" = $1
@@ -122,6 +207,112 @@ router.get('/:id', userAuth, async (req, res) => {
     } catch (error) {
         console.error('Error fetching realization details:', error);
         res.status(500).json({ message: 'Server error' });
+    }
+});
+
+// Save Official VAT Invoice & TTN fields (allowed for both DRAFT and POSTED realizations)
+router.patch('/:id/official-docs', userAuth, async (req, res) => {
+    const { id } = req.params;
+    const {
+        accountingNumber,
+        driverName,
+        driverPosition,
+        vehicleInfo,
+        vehicleLength,
+        vehicleWidth,
+        vehicleHeight,
+        transportType,
+    } = req.body || {};
+
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+
+        const cleanAcc = typeof accountingNumber === 'string' ? accountingNumber.trim() : null;
+        const cleanDriver = typeof driverName === 'string' ? driverName.trim() : null;
+        const cleanDriverPos = typeof driverPosition === 'string' ? driverPosition.trim() : null;
+        const cleanVehicle = typeof vehicleInfo === 'string' ? vehicleInfo.trim() : null;
+        const cleanLen = typeof vehicleLength === 'string' ? vehicleLength.trim() : null;
+        const cleanWidth = typeof vehicleWidth === 'string' ? vehicleWidth.trim() : null;
+        const cleanHeight = typeof vehicleHeight === 'string' ? vehicleHeight.trim() : null;
+        const cleanTransportType = typeof transportType === 'string' && transportType.trim()
+            ? transportType.trim()
+            : 'міжміський';
+
+        const updateRes = await client.query(
+            `UPDATE "Realization"
+             SET "accountingNumber" = $2,
+                 "driverName" = $3,
+                 "driverPosition" = $4,
+                 "vehicleInfo" = $5,
+                 "vehicleLength" = $6,
+                 "vehicleWidth" = $7,
+                 "vehicleHeight" = $8,
+                 "transportType" = $9,
+                 "updatedAt" = NOW()
+             WHERE id = $1
+             RETURNING id, "accountingNumber", "driverName", "driverPosition", "vehicleInfo", "vehicleLength", "vehicleWidth", "vehicleHeight", "transportType"`,
+            [
+                id,
+                cleanAcc || null,
+                cleanDriver || null,
+                cleanDriverPos || null,
+                cleanVehicle || null,
+                cleanLen || null,
+                cleanWidth || null,
+                cleanHeight || null,
+                cleanTransportType,
+            ]
+        );
+
+        if ((updateRes.rowCount || 0) === 0) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ message: 'Realization not found' });
+        }
+
+        // Persist driver preset for quick selection in future realizations
+        if (cleanDriver) {
+            await client.query(
+                `INSERT INTO "TtnPreset" ("type", "value", "meta", "lastUsedAt")
+                 VALUES ('driver', $1, $2::jsonb, NOW())
+                 ON CONFLICT ("type", "value") DO UPDATE
+                 SET "meta" = CASE
+                         WHEN COALESCE($2::jsonb->>'position', '') != '' THEN $2::jsonb
+                         ELSE "TtnPreset"."meta"
+                     END,
+                     "lastUsedAt" = NOW()`,
+                [cleanDriver, JSON.stringify({ position: cleanDriverPos || '' })]
+            );
+        }
+
+        // Persist vehicle preset with dimensions for quick selection in future realizations
+        if (cleanVehicle) {
+            await client.query(
+                `INSERT INTO "TtnPreset" ("type", "value", "meta", "lastUsedAt")
+                 VALUES ('vehicle', $1, $2::jsonb, NOW())
+                 ON CONFLICT ("type", "value") DO UPDATE
+                 SET "meta" = $2::jsonb,
+                     "lastUsedAt" = NOW()`,
+                [
+                    cleanVehicle,
+                    JSON.stringify({
+                        length: cleanLen || '6',
+                        width: cleanWidth || '1.97',
+                        height: cleanHeight || '2.35',
+                        transportType: cleanTransportType,
+                    }),
+                ]
+            );
+        }
+
+        await client.query('COMMIT');
+        res.json(updateRes.rows[0]);
+    } catch (error) {
+        await client.query('ROLLBACK');
+        console.error('Error saving official docs metadata:', error);
+        res.status(500).json({ message: 'Failed to save official invoice / TTN metadata' });
+    } finally {
+        client.release();
     }
 });
 
