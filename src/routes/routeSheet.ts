@@ -81,6 +81,7 @@ router.get('/:id', userAuth, async (req: AuthRequest, res: Response) => {
                    c.name as "counterpartyName",
                    c.address as "counterpartyAddress",
                    c.phone as "counterpartyPhone",
+                   c."defaultSalesType" as "counterpartyDefaultSalesType",
                    c."groupId" as "counterpartyGroupId",
                    COALESCE(g.name, 'Без групи') as "counterpartyGroupName"
             FROM "RouteSheetItem" rsi
