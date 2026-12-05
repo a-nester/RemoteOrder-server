@@ -187,6 +187,7 @@ import { runMigration as addInventoryCountToProductBatchMigration } from './migr
 import { runMigration as createRouteSheetTablesMigration } from './migrations/129_create_route_sheet_tables.js';
 import { runMigration as addBackupSettingsTableMigration } from './migrations/130_add_backup_settings_table.js';
 import { runMigration as addOfficialVatAndTtnFieldsMigration } from './migrations/131_add_official_vat_and_ttn_fields.js';
+import { runMigration as addOfficialNamesAndSubdivisionMigration } from './migrations/132_add_official_names_and_subdivision.js';
 
 const start = async () => {
   try {
@@ -238,6 +239,7 @@ const start = async () => {
     await createRouteSheetTablesMigration();
     await addBackupSettingsTableMigration();
     await addOfficialVatAndTtnFieldsMigration();
+    await addOfficialNamesAndSubdivisionMigration();
 
 
     app.listen(Number(PORT), '0.0.0.0', () => {

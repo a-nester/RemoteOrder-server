@@ -74,7 +74,7 @@ router.get('/counterparties', async (req: AuthRequest, res: Response) => {
 // POST /counterparties
 router.post('/counterparties', async (req: AuthRequest, res: Response) => {
     try {
-        const { name, address, phone, contactPerson, edrpou, isBuyer, isSeller, priceTypeId, groupId, warehouseId, defaultSalesType, organizationId, territoryId } = req.body;
+        const { name, officialName, subdivision, address, phone, contactPerson, edrpou, isBuyer, isSeller, priceTypeId, groupId, warehouseId, defaultSalesType, organizationId, territoryId } = req.body;
 
         if (!name || !name.trim()) return res.status(400).json({ error: 'Name is required' });
 
@@ -94,10 +94,26 @@ router.post('/counterparties', async (req: AuthRequest, res: Response) => {
 
         const result = await pool.query(
             `INSERT INTO "Counterparty" 
-            ("name", "address", "phone", "contactPerson", "edrpou", "isBuyer", "isSeller", "priceTypeId", "groupId", "warehouseId", "defaultSalesType", "organizationId", "territoryId") 
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) 
+            ("name", "officialName", "subdivision", "address", "phone", "contactPerson", "edrpou", "isBuyer", "isSeller", "priceTypeId", "groupId", "warehouseId", "defaultSalesType", "organizationId", "territoryId") 
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) 
             RETURNING *`,
-            [name.trim(), address, phone, contactPerson, edrpou ? String(edrpou).trim() : null, isBuyer || false, isSeller || false, priceTypeId || null, groupId || null, warehouseId || null, defaultSalesType || 'Готівковий', organizationId || null, territoryId || null]
+            [
+                name.trim(),
+                officialName ? String(officialName).trim() : null,
+                subdivision ? String(subdivision).trim() : null,
+                address,
+                phone,
+                contactPerson,
+                edrpou ? String(edrpou).trim() : null,
+                isBuyer || false,
+                isSeller || false,
+                priceTypeId || null,
+                groupId || null,
+                warehouseId || null,
+                defaultSalesType || 'Готівковий',
+                organizationId || null,
+                territoryId || null
+            ]
         );
         res.status(201).json(result.rows[0]);
     } catch (error) {
@@ -110,7 +126,7 @@ router.post('/counterparties', async (req: AuthRequest, res: Response) => {
 router.put('/counterparties/:id', async (req: AuthRequest, res: Response) => {
     try {
         const { id } = req.params;
-        const { name, address, phone, contactPerson, edrpou, isBuyer, isSeller, priceTypeId, groupId, warehouseId, defaultSalesType, organizationId, territoryId } = req.body;
+        const { name, officialName, subdivision, address, phone, contactPerson, edrpou, isBuyer, isSeller, priceTypeId, groupId, warehouseId, defaultSalesType, organizationId, territoryId } = req.body;
 
         if (name && name.trim()) {
             const duplicateCheck = await pool.query(
@@ -130,22 +146,41 @@ router.put('/counterparties/:id', async (req: AuthRequest, res: Response) => {
         const result = await pool.query(
             `UPDATE "Counterparty" 
             SET "name" = COALESCE($2, "name"), 
-                "address" = COALESCE($3, "address"), 
-                "phone" = COALESCE($4, "phone"), 
-                "contactPerson" = COALESCE($5, "contactPerson"), 
-                "edrpou" = $6,
-                "isBuyer" = COALESCE($7, "isBuyer"), 
-                "isSeller" = COALESCE($8, "isSeller"), 
-                "priceTypeId" = $9, -- Allow null
-                "groupId" = $10,    -- Allow null
-                "warehouseId" = $11, -- Allow null
-                "defaultSalesType" = COALESCE($12, "defaultSalesType"),
-                "organizationId" = $13, -- Allow null
-                "territoryId" = $14,    -- Allow null
+                "officialName" = $3,
+                "subdivision" = $4,
+                "address" = COALESCE($5, "address"), 
+                "phone" = COALESCE($6, "phone"), 
+                "contactPerson" = COALESCE($7, "contactPerson"), 
+                "edrpou" = $8,
+                "isBuyer" = COALESCE($9, "isBuyer"), 
+                "isSeller" = COALESCE($10, "isSeller"), 
+                "priceTypeId" = $11, -- Allow null
+                "groupId" = $12,     -- Allow null
+                "warehouseId" = $13, -- Allow null
+                "defaultSalesType" = COALESCE($14, "defaultSalesType"),
+                "organizationId" = $15, -- Allow null
+                "territoryId" = $16,    -- Allow null
                 "updatedAt" = NOW()
             WHERE "id" = $1 
             RETURNING *`,
-            [id, name, address, phone, contactPerson, edrpou !== undefined ? (String(edrpou).trim() || null) : null, isBuyer, isSeller, priceTypeId || null, groupId || null, warehouseId || null, defaultSalesType, organizationId || null, territoryId || null]
+            [
+                id,
+                name,
+                officialName !== undefined ? (String(officialName).trim() || null) : null,
+                subdivision !== undefined ? (String(subdivision).trim() || null) : null,
+                address,
+                phone,
+                contactPerson,
+                edrpou !== undefined ? (String(edrpou).trim() || null) : null,
+                isBuyer,
+                isSeller,
+                priceTypeId || null,
+                groupId || null,
+                warehouseId || null,
+                defaultSalesType,
+                organizationId || null,
+                territoryId || null
+            ]
         );
 
         if (result.rows.length === 0) {

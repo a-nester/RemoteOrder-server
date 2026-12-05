@@ -1,6 +1,7 @@
 export interface Product {
     id: string;
     name: string;
+    officialName?: string | null;
     unit: string;
     category: string;
     inBox?: number | null;

@@ -132,6 +132,8 @@ router.get('/:id', userAuth, async (req, res) => {
         let fetchSql = `
             SELECT r.*,
                    c.name as "counterpartyName",
+                   c."officialName" as "counterpartyOfficialName",
+                   c."subdivision" as "counterpartySubdivision",
                    c.address as "counterpartyAddress",
                    c.phone as "counterpartyPhone",
                    c.edrpou as "counterpartyEdrpou",
@@ -191,6 +193,7 @@ router.get('/:id', userAuth, async (req, res) => {
         const items = await pool.query(`
             SELECT ri.*,
                    p.name as "productName",
+                   p."officialName" as "officialName",
                    COALESCE(p.unit, 'кг') as "unit",
                    p.category as "category",
                    COALESCE(p.weight, 0) as "weight"

@@ -54,7 +54,7 @@ const saveUploadedImagesToDB = async (files: any[]) => {
 // ➕ Create Product
 router.post('/products', upload.array('photos', 5), async (req: Request, res: Response) => {
     try {
-        const { name, unit, category, prices, inBox, barcode, packing, tara, weight } = req.body;
+        const { name, officialName, unit, category, prices, inBox, barcode, packing, tara, weight } = req.body;
         const files = (req as any).files as any[] || [];
         await saveUploadedImagesToDB(files);
         const photoUrls = files ? files.map((file: any) => `/uploads/${file.filename}`) : [];
@@ -69,11 +69,13 @@ router.post('/products', upload.array('photos', 5), async (req: Request, res: Re
             }
         }
 
+        const cleanOfficialName = typeof officialName === 'string' && officialName.trim() ? officialName.trim() : null;
+
         const result = await pool.query(
-            `INSERT INTO "Product" ("name", "unit", "category", "prices", "photos", "inBox", "barcode", "packing", "tara", "weight")
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            `INSERT INTO "Product" ("name", "officialName", "unit", "category", "prices", "photos", "inBox", "barcode", "packing", "tara", "weight")
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
        RETURNING *`,
-            [name, unit, category, JSON.stringify(parsedPrices), photoUrls, inBox || null, barcode || null, packing || null, tara || null, weight || null]
+            [name, cleanOfficialName, unit, category, JSON.stringify(parsedPrices), photoUrls, inBox || null, barcode || null, packing || null, tara || null, weight || null]
         );
         const newProduct = result.rows[0];
 
@@ -106,7 +108,8 @@ router.post('/products', upload.array('photos', 5), async (req: Request, res: Re
 router.put('/products/:id', upload.array('photos', 5), async (req: Request, res: Response) => {
     try {
         const { id } = req.params;
-        const { name, unit, category, prices, existingPhotos, inBox, barcode, packing, tara, weight } = req.body;
+        const { name, officialName, unit, category, prices, existingPhotos, inBox, barcode, packing, tara, weight } = req.body;
+        const cleanOfficialName = typeof officialName === 'string' && officialName.trim() ? officialName.trim() : null;
         const files = (req as any).files as any[] || [];
         await saveUploadedImagesToDB(files);
 
@@ -173,17 +176,17 @@ router.put('/products/:id', upload.array('photos', 5), async (req: Request, res:
         if (updatePhotos) {
             dbResult = await pool.query(`
             UPDATE "Product"
-            SET "name" = $2, "unit" = $3, "category" = $4, "prices" = $5, "photos" = $6, "inBox" = $7, "barcode" = $8, "packing" = $9, "tara" = $10, "weight" = $11, "updatedAt" = NOW()
+            SET "name" = $2, "officialName" = $3, "unit" = $4, "category" = $5, "prices" = $6, "photos" = $7, "inBox" = $8, "barcode" = $9, "packing" = $10, "tara" = $11, "weight" = $12, "updatedAt" = NOW()
             WHERE "id" = $1 RETURNING *`,
-                [id, name, unit, category, JSON.stringify(parsedPrices), finalPhotos, inBox || null, barcode || null, packing || null, tara || null, weight || null]
+                [id, name, cleanOfficialName, unit, category, JSON.stringify(parsedPrices), finalPhotos, inBox || null, barcode || null, packing || null, tara || null, weight || null]
             );
         } else {
             // Don't update photos
             dbResult = await pool.query(`
             UPDATE "Product"
-            SET "name" = $2, "unit" = $3, "category" = $4, "prices" = $5, "inBox" = $6, "barcode" = $7, "packing" = $8, "tara" = $9, "weight" = $10, "updatedAt" = NOW()
+            SET "name" = $2, "officialName" = $3, "unit" = $4, "category" = $5, "prices" = $6, "inBox" = $7, "barcode" = $8, "packing" = $9, "tara" = $10, "weight" = $11, "updatedAt" = NOW()
             WHERE "id" = $1 RETURNING *`,
-                [id, name, unit, category, JSON.stringify(parsedPrices), inBox || null, barcode || null, packing || null, tara || null, weight || null]
+                [id, name, cleanOfficialName, unit, category, JSON.stringify(parsedPrices), inBox || null, barcode || null, packing || null, tara || null, weight || null]
             );
         }
 
