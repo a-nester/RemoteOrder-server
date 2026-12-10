@@ -148,8 +148,9 @@ export class BuyerReturnService {
             if (doc.salesType === 'з ПДВ') {
                 const orgRes = await client.query(`
                     SELECT COALESCE(
+                        (SELECT "vatCostCoefficient" FROM "Organization" WHERE "salesTypes" ? 'з ПДВ' AND "vatCostCoefficient" > 1.0 ORDER BY "updatedAt" DESC LIMIT 1),
+                        (SELECT "vatCostCoefficient" FROM "Organization" WHERE "salesTypes" ? 'з ПДВ' AND "vatCostCoefficient" IS NOT NULL ORDER BY "updatedAt" DESC LIMIT 1),
                         (SELECT "vatCostCoefficient" FROM "Organization" WHERE "vatCostCoefficient" > 1.0 ORDER BY "updatedAt" DESC LIMIT 1),
-                        (SELECT "vatCostCoefficient" FROM "Organization" WHERE "vatCostCoefficient" IS NOT NULL ORDER BY "updatedAt" DESC LIMIT 1),
                         1.0
                     ) as coeff
                 `);

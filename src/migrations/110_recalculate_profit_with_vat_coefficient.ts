@@ -5,11 +5,20 @@ export const runMigration = async () => {
   try {
     await client.query('BEGIN');
 
-    // Recalculate Realization profit with active vatCostCoefficient
+    // Recalculate Realization profit with active VAT organization's vatCostCoefficient
     const resRealization = await client.query(`
       UPDATE "Realization" r
       SET "profit" = r.amount - COALESCE((
-          SELECT SUM(rib.quantity * rib."enterPrice" * CASE WHEN COALESCE(NULLIF(r."salesType", ''), 'Готівковий') = 'з ПДВ' THEN COALESCE((SELECT "vatCostCoefficient" FROM "Organization" WHERE "vatCostCoefficient" > 1.0 ORDER BY "updatedAt" DESC LIMIT 1), 1.0) ELSE 1.0 END)
+          SELECT SUM(rib.quantity * rib."enterPrice" * CASE
+              WHEN COALESCE(NULLIF(r."salesType", ''), (SELECT c."defaultSalesType" FROM "Counterparty" c WHERE c.id = r."counterpartyId"), 'Готівковий') = 'з ПДВ'
+              THEN COALESCE(
+                  (SELECT "vatCostCoefficient" FROM "Organization" WHERE "salesTypes" ? 'з ПДВ' AND "vatCostCoefficient" > 1.0 ORDER BY "updatedAt" DESC LIMIT 1),
+                  (SELECT "vatCostCoefficient" FROM "Organization" WHERE "salesTypes" ? 'з ПДВ' AND "vatCostCoefficient" IS NOT NULL ORDER BY "updatedAt" DESC LIMIT 1),
+                  (SELECT "vatCostCoefficient" FROM "Organization" WHERE "vatCostCoefficient" > 1.0 ORDER BY "updatedAt" DESC LIMIT 1),
+                  1.0
+              )
+              ELSE 1.0
+          END)
           FROM "RealizationItem" ri
           JOIN "RealizationItemBatch" rib ON rib."realizationItemId" = ri.id
           WHERE ri."realizationId" = r.id

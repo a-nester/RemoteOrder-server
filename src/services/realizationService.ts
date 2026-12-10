@@ -7,7 +7,13 @@ export class RealizationService {
         try {
             if (!txClient) await client.query('BEGIN');
 
-            const docRes = await client.query('SELECT * FROM "Realization" WHERE id = $1 FOR UPDATE', [id]);
+            const docRes = await client.query(`
+                SELECT r.*, c."defaultSalesType" as "counterpartyDefaultSalesType"
+                FROM "Realization" r
+                LEFT JOIN "Counterparty" c ON r."counterpartyId" = c.id
+                WHERE r.id = $1
+                FOR UPDATE OF r
+            `, [id]);
             if (docRes.rowCount === 0) throw new Error('Realization not found');
             const doc = docRes.rows[0];
 
@@ -18,7 +24,8 @@ export class RealizationService {
             const itemsRes = await client.query('SELECT * FROM "RealizationItem" WHERE "realizationId" = $1', [id]);
             const items = itemsRes.rows;
 
-            const isVat = doc.salesType === 'з ПДВ';
+            const effectiveSalesType = (doc.salesType && String(doc.salesType).trim()) || doc.counterpartyDefaultSalesType || 'Готівковий';
+            const isVat = effectiveSalesType === 'з ПДВ';
             let totalCostPrice = 0;
             let totalSellPrice = Number(doc.amount);
 
@@ -26,8 +33,9 @@ export class RealizationService {
             if (isVat) {
                 const orgRes = await client.query(`
                     SELECT COALESCE(
+                        (SELECT "vatCostCoefficient" FROM "Organization" WHERE "salesTypes" ? 'з ПДВ' AND "vatCostCoefficient" > 1.0 ORDER BY "updatedAt" DESC LIMIT 1),
+                        (SELECT "vatCostCoefficient" FROM "Organization" WHERE "salesTypes" ? 'з ПДВ' AND "vatCostCoefficient" IS NOT NULL ORDER BY "updatedAt" DESC LIMIT 1),
                         (SELECT "vatCostCoefficient" FROM "Organization" WHERE "vatCostCoefficient" > 1.0 ORDER BY "updatedAt" DESC LIMIT 1),
-                        (SELECT "vatCostCoefficient" FROM "Organization" WHERE "vatCostCoefficient" IS NOT NULL ORDER BY "updatedAt" DESC LIMIT 1),
                         1.0
                     ) as coeff
                 `);

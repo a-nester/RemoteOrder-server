@@ -333,6 +333,13 @@ function buildProductFilter(
     return filter;
 }
 
+const VAT_COEFF_SQL = `COALESCE(
+    (SELECT "vatCostCoefficient" FROM "Organization" WHERE "salesTypes" ? 'з ПДВ' AND "vatCostCoefficient" > 1.0 ORDER BY "updatedAt" DESC LIMIT 1),
+    (SELECT "vatCostCoefficient" FROM "Organization" WHERE "salesTypes" ? 'з ПДВ' AND "vatCostCoefficient" IS NOT NULL ORDER BY "updatedAt" DESC LIMIT 1),
+    (SELECT "vatCostCoefficient" FROM "Organization" WHERE "vatCostCoefficient" > 1.0 ORDER BY "updatedAt" DESC LIMIT 1),
+    1.0
+)`;
+
 // GET /api/reports/sales/general
 router.get('/sales/general', async (req: Request, res: Response) => {
     try {
@@ -422,7 +429,7 @@ router.get('/sales/general', async (req: Request, res: Response) => {
             pFilterBuyerReturn = buildProductFilter(params, product, productCategories, productIds, 'p');
         }
 
-        const VAT_COEFF_SQL = `COALESCE((SELECT "vatCostCoefficient" FROM "Organization" WHERE "vatCostCoefficient" > 1.0 ORDER BY "updatedAt" DESC LIMIT 1), (SELECT "vatCostCoefficient" FROM "Organization" WHERE "vatCostCoefficient" IS NOT NULL ORDER BY "updatedAt" DESC LIMIT 1), 1.0)`;
+        // Uses shared VAT_COEFF_SQL targeting organization with 'з ПДВ'
 
         const query = `
             WITH BaseItems AS (
@@ -618,7 +625,7 @@ router.get('/sales/by-client', async (req: Request, res: Response) => {
             pFilterBuyerReturn = buildProductFilter(params, product, productCategories, productIds, 'p');
         }
 
-        const VAT_COEFF_SQL = `COALESCE((SELECT "vatCostCoefficient" FROM "Organization" WHERE "vatCostCoefficient" > 1.0 ORDER BY "updatedAt" DESC LIMIT 1), (SELECT "vatCostCoefficient" FROM "Organization" WHERE "vatCostCoefficient" IS NOT NULL ORDER BY "updatedAt" DESC LIMIT 1), 1.0)`;
+        // Uses shared VAT_COEFF_SQL targeting organization with 'з ПДВ'
 
         const query = `
             WITH BaseItems AS (
@@ -759,7 +766,7 @@ router.get('/sales/by-client/details', async (req: Request, res: Response) => {
             }
         }
 
-        const VAT_COEFF_SQL = `COALESCE((SELECT "vatCostCoefficient" FROM "Organization" WHERE "vatCostCoefficient" > 1.0 ORDER BY "updatedAt" DESC LIMIT 1), (SELECT "vatCostCoefficient" FROM "Organization" WHERE "vatCostCoefficient" IS NOT NULL ORDER BY "updatedAt" DESC LIMIT 1), 1.0)`;
+        // Uses shared VAT_COEFF_SQL targeting organization with 'з ПДВ'
 
         const query = `
             WITH BaseItems AS (
@@ -911,7 +918,7 @@ router.get('/sales/by-product', async (req: Request, res: Response) => {
             }
         }
 
-        const VAT_COEFF_SQL = `COALESCE((SELECT "vatCostCoefficient" FROM "Organization" WHERE "vatCostCoefficient" > 1.0 ORDER BY "updatedAt" DESC LIMIT 1), (SELECT "vatCostCoefficient" FROM "Organization" WHERE "vatCostCoefficient" IS NOT NULL ORDER BY "updatedAt" DESC LIMIT 1), 1.0)`;
+        // Uses shared VAT_COEFF_SQL targeting organization with 'з ПДВ'
 
         const query = `
             WITH BaseItems AS (
