@@ -188,6 +188,7 @@ import { runMigration as createRouteSheetTablesMigration } from './migrations/12
 import { runMigration as addBackupSettingsTableMigration } from './migrations/130_add_backup_settings_table.js';
 import { runMigration as addOfficialVatAndTtnFieldsMigration } from './migrations/131_add_official_vat_and_ttn_fields.js';
 import { runMigration as addOfficialNamesAndSubdivisionMigration } from './migrations/132_add_official_names_and_subdivision.js';
+import { runMigration as addVatPriceTypeAndModeMigration } from './migrations/133_add_vat_price_type_and_mode.js';
 
 const start = async () => {
   try {
@@ -240,6 +241,7 @@ const start = async () => {
     await addBackupSettingsTableMigration();
     await addOfficialVatAndTtnFieldsMigration();
     await addOfficialNamesAndSubdivisionMigration();
+    await addVatPriceTypeAndModeMigration();
 
 
     app.listen(Number(PORT), '0.0.0.0', () => {

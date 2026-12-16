@@ -264,7 +264,7 @@ router.post('/orders', userAuth, async (req: Request, res: Response) => {
     console.log('[POST /orders] Body:', JSON.stringify(req.body, null, 2));
     const client = await pool.connect();
     try {
-        let { date, counterpartyId, status, items, comment, amount, currency, warehouseId } = req.body;
+        let { date, counterpartyId, status, items, comment, amount, currency, warehouseId, priceIncludesVat } = req.body;
         let user = (req as any).user;
         let userId = user?.id;
 
@@ -309,8 +309,8 @@ router.post('/orders', userAuth, async (req: Request, res: Response) => {
         await client.query('BEGIN');
 
         const insertQuery = `
-            INSERT INTO "Order" (id, "userId", "counterpartyId", status, total, items, comment, "docNumber", "createdAt", "updatedAt", "warehouseId")
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), $10)
+            INSERT INTO "Order" (id, "userId", "counterpartyId", status, total, items, comment, "docNumber", "createdAt", "updatedAt", "warehouseId", "priceIncludesVat")
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), $10, $11)
             RETURNING *
         `;
 
@@ -324,7 +324,8 @@ router.post('/orders', userAuth, async (req: Request, res: Response) => {
             comment,
             docNumber,
             date ? new Date(date) : new Date(),
-            warehouseId || null
+            warehouseId || null,
+            priceIncludesVat === false ? false : true
         ]);
 
         // 2. Insert Items
@@ -452,7 +453,7 @@ router.put('/orders/:id', async (req: Request, res: Response) => {
     const client = await pool.connect();
     try {
         const { id } = req.params;
-        const { status, total, amount, counterpartyId, isDeleted, items, comment, date } = req.body;
+        const { status, total, amount, counterpartyId, isDeleted, items, comment, date, priceIncludesVat } = req.body;
 
         await client.query('BEGIN');
 
@@ -466,6 +467,7 @@ router.put('/orders/:id', async (req: Request, res: Response) => {
                 "items" = COALESCE($6, "items"),
                 "comment" = COALESCE($7, "comment"),
                 "createdAt" = COALESCE($8, "createdAt"),
+                "priceIncludesVat" = COALESCE($9, "priceIncludesVat"),
                 "updatedAt" = NOW()
             WHERE id = $1
             RETURNING *
@@ -477,7 +479,8 @@ router.put('/orders/:id', async (req: Request, res: Response) => {
             isDeleted,
             items ? JSON.stringify(items) : null,
             comment,
-            date
+            date,
+            priceIncludesVat !== undefined ? Boolean(priceIncludesVat) : null
         ]);
 
         if (result.rows.length === 0) {

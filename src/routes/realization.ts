@@ -6,6 +6,7 @@ import { InventoryService } from '../services/inventoryService.js';
 import { RealizationService } from '../services/realizationService.js';
 import { AuditService } from '../services/auditService.js';
 import { getUserAllowedWarehouses, getUserAllowedTerritories } from '../utils/userUtils.js';
+import { calculateVatDocumentTotals, round2 } from '../utils/vatCalc.js';
 
 const router = express.Router();
 
@@ -138,6 +139,7 @@ router.get('/:id', userAuth, async (req, res) => {
                    c.phone as "counterpartyPhone",
                    c.edrpou as "counterpartyEdrpou",
                    c."defaultSalesType" as "counterpartyDefaultSalesType",
+                   COALESCE(pt."isVat", FALSE) as "counterpartyPriceTypeIsVat",
                    w.name as "warehouseName",
                    COALESCE(
                        o.name,
@@ -156,6 +158,7 @@ router.get('/:id', userAuth, async (req, res) => {
                    ) as "organizationFullDetails"
             FROM "Realization" r
             LEFT JOIN "Counterparty" c ON r."counterpartyId" = c.id
+            LEFT JOIN "PriceType" pt ON c."priceTypeId" = pt.id
             LEFT JOIN "Warehouse" w ON r."warehouseId" = w.id
             LEFT JOIN "Organization" o ON c."organizationId" = o.id
             LEFT JOIN LATERAL (
@@ -321,7 +324,7 @@ router.patch('/:id/official-docs', userAuth, async (req, res) => {
 
 // Create Manual Realization
 router.post('/', userAuth, async (req, res) => {
-    let { date, counterpartyId, warehouseId, amount, comment, items, salesType } = req.body;
+    let { date, counterpartyId, warehouseId, amount, comment, items, salesType, priceIncludesVat } = req.body;
     const user = (req as AuthRequest).user;
     
     // Validate allowed warehouses for non-admins
@@ -346,32 +349,78 @@ router.post('/', userAuth, async (req, res) => {
         const number = await generateDocNumber('Realization', new Date(), 'number');
         const userId = (req as AuthRequest).user?.id;
 
+        const isNetVatMode = priceIncludesVat === false;
+        let finalAmount = Number(amount || 0);
+        let preparedItems: Array<{
+            productId: string;
+            quantity: number;
+            price: number;
+            priceNoVat: number | null;
+            totalNoVat: number | null;
+            total: number;
+        }> = [];
+
+        if (items && Array.isArray(items)) {
+            if (isNetVatMode) {
+                const calc = calculateVatDocumentTotals(
+                    items.map((item: any) => ({
+                        productId: item.productId,
+                        quantity: Number(item.quantity || 0),
+                        priceNoVat: Number(item.priceNoVat ?? item.sellPrice ?? item.price ?? 0),
+                    }))
+                );
+                finalAmount = calc.totalWithVat;
+                preparedItems = calc.items.map((it) => ({
+                    productId: it.productId,
+                    quantity: it.quantity,
+                    price: it.priceNoVat,
+                    priceNoVat: it.priceNoVat,
+                    totalNoVat: it.totalNoVat,
+                    total: it.totalWithVat,
+                }));
+            } else {
+                preparedItems = items.map((item: any) => {
+                    const qty = Number(item.quantity || 0);
+                    const p = Number(item.sellPrice ?? item.price ?? 0);
+                    const tot = item.total !== undefined ? Number(item.total) : round2(qty * p);
+                    return {
+                        productId: item.productId,
+                        quantity: qty,
+                        price: p,
+                        priceNoVat: null,
+                        totalNoVat: null,
+                        total: tot,
+                    };
+                });
+            }
+        }
+
         // Insert Header
         const realizationRes = await client.query(`
             INSERT INTO "Realization" (
-                "date", "number", "counterpartyId", "warehouseId", "status", "amount", "currency", "createdBy", "comment", "salesType"
+                "date", "number", "counterpartyId", "warehouseId", "status", "amount", "currency", "createdBy", "comment", "salesType", "priceIncludesVat"
             ) VALUES (
-               COALESCE($1, NOW()), $2, $3, $4, 'DRAFT', $5, 'UAH', $6, $7, COALESCE($8, 'Готівковий')
+               COALESCE($1, NOW()), $2, $3, $4, 'DRAFT', $5, 'UAH', $6, $7, COALESCE($8, 'Готівковий'), $9
             ) RETURNING id
-        `, [date, number, counterpartyId, warehouseId, amount, userId, comment, salesType]);
+        `, [date, number, counterpartyId, warehouseId, finalAmount, userId, comment, salesType, !isNetVatMode]);
 
         const realizationId = realizationRes.rows[0].id;
 
         // Insert Items
-        if (items && Array.isArray(items)) {
-            for (const [index, item] of items.entries()) {
-                await client.query(`
-                    INSERT INTO "RealizationItem" ("realizationId", "productId", "quantity", "price", "total", "sortOrder")
-                    VALUES ($1, $2, $3, $4, $5, $6)
-                `, [
-                    realizationId,
-                    item.productId,
-                    item.quantity,
-                    item.sellPrice || item.price,
-                    item.total,
-                    index
-                ]);
-            }
+        for (const [index, item] of preparedItems.entries()) {
+            await client.query(`
+                INSERT INTO "RealizationItem" ("realizationId", "productId", "quantity", "price", "priceNoVat", "totalNoVat", "total", "sortOrder")
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            `, [
+                realizationId,
+                item.productId,
+                item.quantity,
+                item.price,
+                item.priceNoVat,
+                item.totalNoVat,
+                item.total,
+                index
+            ]);
         }
 
         await client.query('COMMIT');
@@ -415,7 +464,6 @@ router.post('/from-order/:orderId', userAuth, async (req, res) => {
         }
 
         // 3. Determine Warehouse and Sales Type (from Counterparty or Default)
-        // Check Counterparty for default warehouse and salesType
         let warehouseId = null;
         let salesType = 'Готівковий';
         if (order.counterpartyId) {
@@ -435,16 +483,59 @@ router.post('/from-order/:orderId', userAuth, async (req, res) => {
         // 4. Generate Number
         const number = await generateDocNumber('Realization', new Date(), 'number');
 
+        const isNetVatMode = order.priceIncludesVat === false;
+        let finalAmount = Number(order.total || 0);
+        let preparedItems: Array<{
+            productId: string;
+            quantity: number;
+            price: number;
+            priceNoVat: number | null;
+            totalNoVat: number | null;
+            total: number;
+        }> = [];
+
+        if (isNetVatMode) {
+            const calc = calculateVatDocumentTotals(
+                items.map((item: any) => ({
+                    productId: item.productId,
+                    quantity: Number(item.quantity || 0),
+                    priceNoVat: Number(item.sellPrice ?? item.price ?? 0),
+                }))
+            );
+            finalAmount = calc.totalWithVat;
+            preparedItems = calc.items.map((it) => ({
+                productId: it.productId,
+                quantity: it.quantity,
+                price: it.priceNoVat,
+                priceNoVat: it.priceNoVat,
+                totalNoVat: it.totalNoVat,
+                total: it.totalWithVat,
+            }));
+        } else {
+            preparedItems = items.map((item: any) => {
+                const qty = Number(item.quantity || 0);
+                const p = Number(item.sellPrice ?? item.price ?? 0);
+                return {
+                    productId: item.productId,
+                    quantity: qty,
+                    price: p,
+                    priceNoVat: null,
+                    totalNoVat: null,
+                    total: round2(qty * p),
+                };
+            });
+        }
+
         // 5. Create Realization Header
         const userId = (req as AuthRequest).user?.id;
 
         const realizationRes = await client.query(`
             INSERT INTO "Realization" (
-                "date", "number", "counterpartyId", "warehouseId", "status", "amount", "currency", "createdBy", "orderId", "salesType"
+                "date", "number", "counterpartyId", "warehouseId", "status", "amount", "currency", "createdBy", "orderId", "salesType", "priceIncludesVat"
             ) VALUES (
-               NOW(), $1, $2, $3, 'DRAFT', $4, $5, $6, $7, $8
+               NOW(), $1, $2, $3, 'DRAFT', $4, $5, $6, $7, $8, $9
             ) RETURNING id
-        `, [number, order.counterpartyId, warehouseId, order.total, order.currency, userId, orderId, salesType]);
+        `, [number, order.counterpartyId, warehouseId, finalAmount, order.currency, userId, orderId, salesType, !isNetVatMode]);
 
         // Update Order Status to ACCEPTED
         await client.query(`UPDATE "Order" SET "status" = 'ACCEPTED', "updatedAt" = NOW() WHERE "id" = $1`, [orderId]);
@@ -452,16 +543,18 @@ router.post('/from-order/:orderId', userAuth, async (req, res) => {
         const realizationId = realizationRes.rows[0].id;
 
         // 6. Create Realization Items
-        for (const [index, item] of items.entries()) {
+        for (const [index, item] of preparedItems.entries()) {
             await client.query(`
-                INSERT INTO "RealizationItem" ("realizationId", "productId", "quantity", "price", "total", "sortOrder")
-                VALUES ($1, $2, $3, $4, $5, $6)
+                INSERT INTO "RealizationItem" ("realizationId", "productId", "quantity", "price", "priceNoVat", "totalNoVat", "total", "sortOrder")
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
             `, [
                 realizationId,
                 item.productId,
                 item.quantity,
-                item.sellPrice,
-                Number(item.quantity) * Number(item.sellPrice),
+                item.price,
+                item.priceNoVat,
+                item.totalNoVat,
+                item.total,
                 index
             ]);
         }
@@ -481,16 +574,66 @@ router.post('/from-order/:orderId', userAuth, async (req, res) => {
 // Edit Realization
 router.put('/:id', userAuth, async (req, res) => {
     const { id } = req.params;
-    const { date, counterpartyId, warehouseId, amount, items, comment, salesType } = req.body;
+    const { date, counterpartyId, warehouseId, amount, items, comment, salesType, priceIncludesVat } = req.body;
     const client = await pool.connect();
 
     try {
         await client.query('BEGIN');
 
         // Check if exists and not posted
-        const realRes = await client.query('SELECT status FROM "Realization" WHERE id = $1', [id]);
+        const realRes = await client.query('SELECT status, "priceIncludesVat" FROM "Realization" WHERE id = $1', [id]);
         if (realRes.rowCount === 0) throw new Error('Realization not found');
         if (realRes.rows[0].status === 'POSTED') throw new Error('Cannot edit a POSTED realization');
+
+        const effectivePriceIncludesVat =
+            priceIncludesVat !== undefined
+                ? Boolean(priceIncludesVat)
+                : realRes.rows[0].priceIncludesVat !== false;
+
+        let finalAmount = amount;
+        let preparedItems: Array<{
+            productId: string;
+            quantity: number;
+            price: number;
+            priceNoVat: number | null;
+            totalNoVat: number | null;
+            total: number;
+        }> | null = null;
+
+        if (items && Array.isArray(items)) {
+            if (!effectivePriceIncludesVat) {
+                const calc = calculateVatDocumentTotals(
+                    items.map((item: any) => ({
+                        productId: item.productId,
+                        quantity: Number(item.quantity || 0),
+                        priceNoVat: Number(item.priceNoVat ?? item.sellPrice ?? item.price ?? 0),
+                    }))
+                );
+                finalAmount = calc.totalWithVat;
+                preparedItems = calc.items.map((it) => ({
+                    productId: it.productId,
+                    quantity: it.quantity,
+                    price: it.priceNoVat,
+                    priceNoVat: it.priceNoVat,
+                    totalNoVat: it.totalNoVat,
+                    total: it.totalWithVat,
+                }));
+            } else {
+                preparedItems = items.map((item: any) => {
+                    const qty = Number(item.quantity || 0);
+                    const p = Number(item.sellPrice ?? item.price ?? 0);
+                    const tot = item.total !== undefined ? Number(item.total) : round2(qty * p);
+                    return {
+                        productId: item.productId,
+                        quantity: qty,
+                        price: p,
+                        priceNoVat: null,
+                        totalNoVat: null,
+                        total: tot,
+                    };
+                });
+            }
+        }
 
         // Update Header
         await client.query(`
@@ -501,18 +644,19 @@ router.put('/:id', userAuth, async (req, res) => {
                 "comment" = COALESCE($4, "comment"),
                 "amount" = COALESCE($5, "amount"),
                 "salesType" = COALESCE($7, "salesType"),
+                "priceIncludesVat" = $8,
                 "updatedAt" = NOW()
             WHERE id = $6
-        `, [date, counterpartyId, warehouseId, comment, amount, id, salesType]);
+        `, [date, counterpartyId, warehouseId, comment, finalAmount, id, salesType, effectivePriceIncludesVat]);
 
         // If items are provided, wipe and recreate (easier than delta patching)
-        if (items && Array.isArray(items)) {
+        if (preparedItems) {
             await client.query('DELETE FROM "RealizationItem" WHERE "realizationId" = $1', [id]);
-            for (const [index, item] of items.entries()) {
+            for (const [index, item] of preparedItems.entries()) {
                 await client.query(`
-                    INSERT INTO "RealizationItem" ("realizationId", "productId", "quantity", "price", "total", "sortOrder")
-                    VALUES ($1, $2, $3, $4, $5, $6)
-                `, [id, item.productId, item.quantity, item.sellPrice || item.price, item.total, index]);
+                    INSERT INTO "RealizationItem" ("realizationId", "productId", "quantity", "price", "priceNoVat", "totalNoVat", "total", "sortOrder")
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                `, [id, item.productId, item.quantity, item.price, item.priceNoVat, item.totalNoVat, item.total, index]);
             }
         }
 

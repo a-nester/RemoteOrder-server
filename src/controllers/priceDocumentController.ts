@@ -41,7 +41,11 @@ export const getDocument = async (req: Request, res: Response): Promise<any> => 
     const { id } = req.params;
     try {
         const docResult = await pool.query(`
-            SELECT pd.*, pt.name as "targetPriceTypeName", spt.name as "sourcePriceTypeName"
+            SELECT pd.*,
+                   pt.name as "targetPriceTypeName",
+                   COALESCE(pt."isVat", FALSE) as "targetPriceTypeIsVat",
+                   spt.name as "sourcePriceTypeName",
+                   COALESCE(spt."isVat", FALSE) as "sourcePriceTypeIsVat"
             FROM "PriceDocument" pd
             LEFT JOIN "PriceType" pt ON pd."targetPriceTypeId" = pt.id
             LEFT JOIN "PriceType" spt ON pd."sourcePriceTypeId" = spt.id

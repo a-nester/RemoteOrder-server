@@ -32,15 +32,15 @@ router.get('/price-types', async (req: Request, res: Response) => {
 // ➕ Create new price type
 router.post('/price-types', async (req: Request, res: Response) => {
     try {
-        const { name, slug, currency } = req.body;
+        const { name, slug, currency, isVat } = req.body;
 
         if (!name || !slug) {
             return res.status(400).json({ error: 'Name and slug are required' });
         }
 
         const result = await pool.query(
-            `INSERT INTO "PriceType" ("name", "slug", "currency") VALUES ($1, $2, $3) RETURNING *`,
-            [name, slug, currency || 'UAH']
+            `INSERT INTO "PriceType" ("name", "slug", "currency", "isVat") VALUES ($1, $2, $3, $4) RETURNING *`,
+            [name, slug, currency || 'UAH', Boolean(isVat)]
         );
         res.status(201).json(result.rows[0]);
     } catch (error) {
@@ -56,17 +56,18 @@ router.post('/price-types', async (req: Request, res: Response) => {
 router.put('/price-types/:id', async (req: Request, res: Response) => {
     try {
         const { id } = req.params;
-        const { name, slug, currency } = req.body;
+        const { name, slug, currency, isVat } = req.body;
 
         const result = await pool.query(
             `UPDATE "PriceType" 
              SET "name" = COALESCE($1, "name"), 
                  "slug" = COALESCE($2, "slug"), 
                  "currency" = COALESCE($3, "currency"),
+                 "isVat" = COALESCE($4, "isVat"),
                  "updatedAt" = NOW() 
-             WHERE "id" = $4 AND "deleted" = false 
+             WHERE "id" = $5 AND "deleted" = false 
              RETURNING *`,
-            [name, slug, currency, id]
+            [name, slug, currency, isVat !== undefined ? Boolean(isVat) : null, id]
         );
 
         if (result.rows.length === 0) {
@@ -77,6 +78,97 @@ router.put('/price-types/:id', async (req: Request, res: Response) => {
     } catch (error) {
         console.error('Update price type error:', error);
         res.status(500).json({ error: 'Failed to update price type' });
+    }
+});
+
+// 🔄 One-time conversion of existing prices for a VAT price type from gross (with VAT) to net (without VAT: ÷ 1.2)
+router.post('/price-types/:id/convert-to-net-vat', async (req: Request, res: Response) => {
+    const { id } = req.params;
+    const { force } = req.body || {};
+    const client = await pool.connect();
+
+    try {
+        await client.query('BEGIN');
+
+        const ptRes = await client.query(
+            'SELECT * FROM "PriceType" WHERE "id" = $1 AND "deleted" = false FOR UPDATE',
+            [id]
+        );
+        if (ptRes.rows.length === 0) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'Price type not found' });
+        }
+
+        const priceType = ptRes.rows[0];
+        if (!priceType.isVat) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ error: 'Спочатку увімкніть галочку "з ПДВ" для цього типу цін.' });
+        }
+
+        if (priceType.vatConvertedAt && !force) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({
+                error: 'Ціни для цього типу вже були переведені в без ПДВ.',
+                vatConvertedAt: priceType.vatConvertedAt,
+            });
+        }
+
+        const slug = priceType.slug;
+
+        // Fetch all active products that have a positive numeric price for this slug
+        const productsRes = await client.query(
+            `SELECT id, (prices->>$1)::numeric as "oldPrice"
+             FROM "Product"
+             WHERE "deleted" = false
+               AND prices ? $1
+               AND NULLIF(TRIM(prices->>$1), '') IS NOT NULL
+               AND (prices->>$1)::numeric > 0`,
+            [slug]
+        );
+
+        let updatedCount = 0;
+        const userId = (req as any).user?.id || null;
+
+        for (const row of productsRes.rows) {
+            const oldPrice = Number(row.oldPrice);
+            const newPrice = Math.round(((oldPrice / 1.2) + Number.EPSILON) * 100) / 100;
+
+            await client.query(
+                `INSERT INTO "PriceJournal" ("productId", "priceTypeId", "oldPrice", "newPrice", "effectiveDate", "createdBy", "reason", "createdAt")
+                 VALUES ($1, $2, $3, $4, NOW(), $5, $6, NOW())`,
+                [row.id, id, oldPrice, newPrice, userId, 'Переведення цін у без ПДВ (÷ 1.2)']
+            );
+
+            await client.query(
+                `UPDATE "Product"
+                 SET "prices" = jsonb_set(COALESCE("prices"::jsonb, '{}'::jsonb), ARRAY[$1], to_jsonb($2::numeric)),
+                     "updatedAt" = NOW()
+                 WHERE id = $3`,
+                [slug, newPrice, row.id]
+            );
+            updatedCount++;
+        }
+
+        const updatedPt = await client.query(
+            `UPDATE "PriceType"
+             SET "vatConvertedAt" = NOW(), "updatedAt" = NOW()
+             WHERE id = $1
+             RETURNING *`,
+            [id]
+        );
+
+        await client.query('COMMIT');
+        res.json({
+            success: true,
+            updatedCount,
+            priceType: updatedPt.rows[0],
+        });
+    } catch (error) {
+        await client.query('ROLLBACK');
+        console.error('Convert VAT prices error:', error);
+        res.status(500).json({ error: 'Не вдалося перевести ціни в без ПДВ' });
+    } finally {
+        client.release();
     }
 });
 

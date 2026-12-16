@@ -119,10 +119,9 @@ router.post('/sync/push', async (req: Request, res: Response) => {
           try {
             await client.query('BEGIN');
 
-            const fields = ['id', 'userId', 'counterpartyId', 'status', 'total', 'items', 'isDeleted', 'createdAt', 'updatedAt'];
             const insertQuery = `
-               INSERT INTO "Order" (id, "userId", "counterpartyId", status, total, items, "isDeleted", "createdAt", "updatedAt")
-               VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8, NOW()), NOW())
+               INSERT INTO "Order" (id, "userId", "counterpartyId", status, total, items, "isDeleted", "createdAt", "priceIncludesVat", "updatedAt")
+               VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8, NOW()), $9, NOW())
                ON CONFLICT (id) DO UPDATE SET
                   "counterpartyId" = COALESCE(EXCLUDED."counterpartyId", "Order"."counterpartyId"),
                   status = COALESCE(EXCLUDED.status, "Order".status),
@@ -133,6 +132,7 @@ router.post('/sync/push', async (req: Request, res: Response) => {
                   END,
                   "isDeleted" = EXCLUDED."isDeleted",
                   "createdAt" = COALESCE(EXCLUDED."createdAt", "Order"."createdAt"),
+                  "priceIncludesVat" = COALESCE(EXCLUDED."priceIncludesVat", "Order"."priceIncludesVat"),
                   "updatedAt" = NOW()
                RETURNING *
              `;
@@ -146,7 +146,8 @@ router.post('/sync/push', async (req: Request, res: Response) => {
               data.total || 0,
               JSON.stringify(data.items || []), // Keep JSON for compatibility/cache
               data.isDeleted ? true : false,
-              data.date ? new Date(data.date).toISOString() : null
+              data.date ? new Date(data.date).toISOString() : null,
+              data.priceIncludesVat === false ? false : true
             ]);
 
             // 2. Process Items (Just Save, No Stock Deduction)
@@ -186,6 +187,7 @@ router.post('/sync/push', async (req: Request, res: Response) => {
                 END,
                 "isDeleted" = COALESCE($6, "isDeleted"),
                 "createdAt" = COALESCE($7, "createdAt"),
+                "priceIncludesVat" = COALESCE($8, "priceIncludesVat"),
                 "updatedAt" = NOW()
             WHERE id = $1
             RETURNING *
@@ -197,7 +199,8 @@ router.post('/sync/push', async (req: Request, res: Response) => {
             data.total || null,
             data.items ? JSON.stringify(data.items) : null,
             data.isDeleted !== undefined ? data.isDeleted : null,
-            data.date ? new Date(data.date).toISOString() : null
+            data.date ? new Date(data.date).toISOString() : null,
+            data.priceIncludesVat !== undefined ? Boolean(data.priceIncludesVat) : null
           ]);
 
         } else if (operation === 'DELETE') {
