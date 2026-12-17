@@ -7,7 +7,8 @@ import {
     updateDocumentItems,
     applyDocument,
     unpostDocument,
-    copyDocument
+    copyDocument,
+    deleteDocument
 } from '../controllers/priceDocumentController.js';
 
 const router = Router();
@@ -20,5 +21,6 @@ router.put('/:id/items', updateDocumentItems);
 router.post('/:id/apply', applyDocument);
 router.post('/:id/unpost', unpostDocument);
 router.post('/:id/copy', copyDocument);
+router.delete('/:id', deleteDocument);
 
 export default router;

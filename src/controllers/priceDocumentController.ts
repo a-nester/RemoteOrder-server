@@ -223,3 +223,40 @@ export const copyDocument = async (req: Request, res: Response): Promise<any> =>
         client.release();
     }
 };
+
+export const deleteDocument = async (req: Request, res: Response): Promise<any> => {
+    const { id } = req.params;
+    const client = await pool.connect();
+
+    try {
+        await client.query('BEGIN');
+
+        const docCheck = await client.query(
+            'SELECT status FROM "PriceDocument" WHERE id = $1 FOR UPDATE',
+            [id]
+        );
+        if (docCheck.rows.length === 0) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'Документ не знайдено' });
+        }
+
+        if (docCheck.rows[0].status !== 'DRAFT') {
+            await client.query('ROLLBACK');
+            return res.status(400).json({
+                error: 'Неможливо видалити проведений документ. Можна видалити тільки чернетку.'
+            });
+        }
+
+        await client.query('DELETE FROM "PriceDocumentItem" WHERE "documentId" = $1', [id]);
+        await client.query('DELETE FROM "PriceDocument" WHERE id = $1', [id]);
+
+        await client.query('COMMIT');
+        res.json({ success: true });
+    } catch (error) {
+        await client.query('ROLLBACK');
+        console.error('Error deleting price document:', error);
+        res.status(500).json({ error: error instanceof Error ? error.message : 'Не вдалося видалити документ' });
+    } finally {
+        client.release();
+    }
+};
