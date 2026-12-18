@@ -76,6 +76,110 @@ router.get('/', userAuth, async (req, res) => {
     }
 });
 
+// BULK POST (Масове проведення) Realizations
+router.post('/bulk-post', userAuth, async (req: AuthRequest, res) => {
+    try {
+        const rawIds = req.body?.ids;
+        if (!Array.isArray(rawIds) || rawIds.length === 0) {
+            return res.status(400).json({ message: 'Не обрано жодної накладної для проведення' });
+        }
+
+        const ids = Array.from(
+            new Set(rawIds.filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0))
+        );
+        if (ids.length === 0) {
+            return res.status(400).json({ message: 'Некоректний список ідентифікаторів накладних' });
+        }
+
+        const user = req.user;
+        const params: any[] = [ids];
+        let query = `
+            SELECT r.id, r.number, r.date, r.status, r."warehouseId", c.name as "counterpartyName"
+            FROM "Realization" r
+            LEFT JOIN "Counterparty" c ON r."counterpartyId" = c.id
+            WHERE r.id = ANY($1::uuid[]) AND r."isDeleted" = FALSE
+        `;
+        if (user && user.role !== 'admin' && user.warehouseId) {
+            query += ` AND r."warehouseId" = $2`;
+            params.push(user.warehouseId);
+        }
+        // Post chronologically so FIFO stock batches deduct in proper order
+        query += ` ORDER BY r.date ASC, r.number ASC`;
+
+        const docsRes = await pool.query(query, params);
+        const docs = docsRes.rows;
+
+        const posted: Array<{ id: string; number: string; counterpartyName: string; profit: number }> = [];
+        const skipped: Array<{ id: string; number: string; counterpartyName: string; reason: string }> = [];
+        const failed: Array<{
+            id: string;
+            number: string;
+            counterpartyName: string;
+            error: string;
+            code?: string | undefined;
+            details?: any;
+        }> = [];
+
+        for (const doc of docs) {
+            const docNum = String(doc.number || doc.id.slice(0, 8));
+            const cpName = doc.counterpartyName || '—';
+
+            if (doc.status === 'POSTED') {
+                skipped.push({ id: doc.id, number: docNum, counterpartyName: cpName, reason: 'Вже проведено' });
+                continue;
+            }
+            if (doc.status === 'CANCELED') {
+                skipped.push({ id: doc.id, number: docNum, counterpartyName: cpName, reason: 'Скасовано' });
+                continue;
+            }
+
+            try {
+                const result = await RealizationService.post(doc.id);
+                posted.push({
+                    id: doc.id,
+                    number: docNum,
+                    counterpartyName: cpName,
+                    profit: Number(result.profit || 0),
+                });
+            } catch (error: any) {
+                let errMsg = error instanceof Error ? error.message : 'Помилка проведення';
+                let code: string | undefined;
+                let details: any;
+                try {
+                    const parsed = JSON.parse(errMsg);
+                    if (parsed && parsed.code === 'INSUFFICIENT_STOCK') {
+                        code = 'INSUFFICIENT_STOCK';
+                        details = parsed;
+                        errMsg = parsed.productName
+                            ? `Недостатньо товару «${parsed.productName}»: потрібно ${parsed.needed}, не вистачає ${parsed.missing}`
+                            : 'Недостатньо товару на залишку';
+                    }
+                } catch {
+                    // plain string error
+                }
+                failed.push({
+                    id: doc.id,
+                    number: docNum,
+                    counterpartyName: cpName,
+                    error: errMsg,
+                    code,
+                    details,
+                });
+            }
+        }
+
+        res.json({
+            totalRequested: ids.length,
+            posted,
+            skipped,
+            failed,
+        });
+    } catch (error: any) {
+        console.error('Error bulk posting realizations:', error);
+        res.status(500).json({ message: error?.message || 'Помилка масового проведення' });
+    }
+});
+
 // Get TTN presets (saved drivers, vehicles, and last accounting number for fast input)
 router.get('/ttn-presets', userAuth, async (req, res) => {
     try {
