@@ -63,10 +63,14 @@ export class GoodsReceiptController {
             res.json(doc);
         } catch (error: any) {
             console.error('Update GoodsReceipt error:', error);
-            if (error.message === 'Cannot edit POSTED document') {
+            if (error.message && (
+                error.message === 'Cannot edit POSTED document' ||
+                error.message === 'Document not found' ||
+                error.message.includes('Проданий товар')
+            )) {
                 return res.status(400).json({ error: error.message });
             }
-            res.status(500).json({ error: 'Failed to update' });
+            res.status(500).json({ error: error.message || 'Failed to update' });
         }
     }
 
@@ -91,10 +95,14 @@ export class GoodsReceiptController {
             res.json(doc);
         } catch (error: any) {
             console.error('Unpost GoodsReceipt error:', error);
-            if (error.message === 'Document is not posted') {
+            if (error.message && (
+                error.message === 'Document is not posted' ||
+                error.message === 'Document not found' ||
+                error.message.includes('Неможливо розпровести')
+            )) {
                 return res.status(400).json({ error: error.message });
             }
-            res.status(500).json({ error: 'Failed to unpost document' });
+            res.status(500).json({ error: error.message || 'Failed to unpost document' });
         }
     }
 

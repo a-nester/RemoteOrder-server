@@ -255,7 +255,7 @@ export class GoodsReceiptService {
         if (docRes.rows.length === 0) return null;
 
         const itemsRes = await pool.query(`
-    SELECT gri.*, p.name as "productName"
+    SELECT gri.*, p.name as "productName", p.unit
     FROM "GoodsReceiptItem" gri
     LEFT JOIN "Product" p ON p.id = gri."productId"::uuid
     WHERE gri."goodsReceiptId" = $1
@@ -270,7 +270,8 @@ export class GoodsReceiptService {
     static async getAll(filters: any) {
         let query = `
             SELECT gr.*, c.name as "providerName", w.name as "warehouseName",
-                   (SELECT COALESCE(SUM(total), 0) FROM "GoodsReceiptItem" WHERE "goodsReceiptId" = gr.id) as amount
+                   (SELECT COALESCE(SUM(total), 0) FROM "GoodsReceiptItem" WHERE "goodsReceiptId" = gr.id) as amount,
+                   (SELECT COUNT(*)::int FROM "GoodsReceiptItem" WHERE "goodsReceiptId" = gr.id) as "itemsCount"
             FROM "GoodsReceipt" gr
             LEFT JOIN "Counterparty" c ON c.id = gr."providerId"
             LEFT JOIN "Warehouse" w ON w.id = gr."warehouseId"
@@ -280,11 +281,11 @@ export class GoodsReceiptService {
         let pIdx = 1;
 
         if (filters.startDate) {
-            query += ` AND gr.date >= $${pIdx++}`;
+            query += ` AND gr.date::date >= $${pIdx++}::date`;
             params.push(filters.startDate);
         }
         if (filters.endDate) {
-            query += ` AND gr.date <= $${pIdx++}`;
+            query += ` AND gr.date::date <= $${pIdx++}::date`;
             params.push(filters.endDate);
         }
         if (filters.warehouseId) {
