@@ -1,5 +1,5 @@
-import { Router } from 'express';
-import { adminAuth } from '../middleware/auth.js';
+import { Router, Response, NextFunction } from 'express';
+import { adminAuth, userAuth, AuthRequest } from '../middleware/auth.js';
 import {
     getAllClientPriceDocuments,
     getClientPriceDocumentById,
@@ -15,11 +15,38 @@ import {
 
 const router = Router();
 
+// Allow admins/managers (or legacy admin secret) for any counterparty,
+// and allow mobile/client users to read active discounts for their own counterpartyId.
+const discountsAuth = async (req: AuthRequest, res: Response, next: NextFunction): Promise<any> => {
+    const adminSecret = req.headers['x-admin-secret'];
+    if (adminSecret && adminSecret === process.env.ADMIN_SECRET) {
+        req.user = { role: 'admin', warehouseId: null, visibleWarehouses: [], permissions: {} };
+        return next();
+    }
+    return userAuth(req, res, () => {
+        const user = req.user;
+        if (!user) {
+            res.status(401).json({ error: 'Unauthorized' });
+            return;
+        }
+        if (user.role === 'admin' || user.role === 'manager') {
+            next();
+            return;
+        }
+        if (user.counterpartyId && String(user.counterpartyId) === String(req.params.counterpartyId)) {
+            next();
+            return;
+        }
+        res.status(403).json({ error: 'Access denied.' });
+    });
+};
+
+router.get('/discounts/:counterpartyId', discountsAuth, getActiveClientDiscounts);
+
 router.use(adminAuth);
 
 router.get('/', getAllClientPriceDocuments);
 router.get('/prepare-items', prepareClientPriceDocumentItems);
-router.get('/discounts/:counterpartyId', getActiveClientDiscounts);
 router.get('/:id', getClientPriceDocumentById);
 router.post('/', createClientPriceDocument);
 router.put('/:id', updateClientPriceDocument);

@@ -32,12 +32,15 @@ router.post('/sync/pull', async (req: Request, res: Response) => {
   }
 });
 
-import { transformProductForUser, Product, User } from '../utils/productTransformer.js';
+import { transformProductForUser, Product, User, ActiveClientDiscount } from '../utils/productTransformer.js';
+import { ClientPriceDocumentService } from '../services/clientPriceDocumentService.js';
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // 📦 Endpoint для отримання списку продуктів (для перевірки та синхронізації)
 router.get('/products', async (req: Request, res: Response) => {
   try {
-    const { lastSync } = req.query; 
+    const { lastSync, counterpartyId: queryCounterpartyId } = req.query;
     let { userId } = req.query; // Assuming userId passed for now, or extract from token
     const lastSyncDate = lastSync ? new Date(String(lastSync)) : new Date(0);
     const adminSecret = req.headers['x-admin-secret'] as string;
@@ -75,14 +78,78 @@ router.get('/products', async (req: Request, res: Response) => {
       }
     }
 
-    const result = await pool.query(
-      'SELECT * FROM "Product" WHERE "updatedAt" > $1 ORDER BY "updatedAt" ASC',
-      [lastSyncDate]
-    );
+    // Resolve counterparty price type & active client discounts (for mobile app sync)
+    const rawCounterpartyId =
+      (typeof queryCounterpartyId === 'string' && queryCounterpartyId.trim())
+        ? queryCounterpartyId.trim()
+        : (user?.counterpartyId ? String(user.counterpartyId).trim() : null);
+    const validCounterpartyId = rawCounterpartyId && UUID_REGEX.test(rawCounterpartyId) ? rawCounterpartyId : null;
+
+    let priceTypeId: string | null = null;
+    let priceTypeSlug: string | null = null;
+    let discountMap: Record<string, ActiveClientDiscount> | undefined;
+
+    if (validCounterpartyId) {
+      const cpRes = await pool.query(`
+        SELECT c."priceTypeId", pt.slug as "priceTypeSlug"
+        FROM "Counterparty" c
+        LEFT JOIN "PriceType" pt ON c."priceTypeId" = pt.id
+        WHERE c.id = $1
+      `, [validCounterpartyId]);
+      if (cpRes.rows.length > 0) {
+        priceTypeId = cpRes.rows[0].priceTypeId || null;
+        priceTypeSlug = cpRes.rows[0].priceTypeSlug || null;
+      }
+
+      const activeDiscounts = await ClientPriceDocumentService.getActiveDiscounts(validCounterpartyId);
+      if (activeDiscounts.length > 0) {
+        discountMap = {};
+        for (const d of activeDiscounts) {
+          const pid = String(d.productId || '');
+          if (pid) {
+            const entry: ActiveClientDiscount = {
+              discountPercent: d.discountPercent,
+              roundingMethod: d.roundingMethod,
+              roundingValue: d.roundingValue
+            };
+            discountMap[pid] = entry;
+            discountMap[pid.toLowerCase()] = entry;
+          }
+        }
+      }
+    }
+
+    const result = validCounterpartyId
+      ? await pool.query(
+          `SELECT p.* FROM "Product" p
+           WHERE p."updatedAt" > $1
+              OR EXISTS (
+                  SELECT 1
+                  FROM "ClientPriceDocument" cpd
+                  JOIN "ClientPriceDocumentItem" cpdi ON cpdi."documentId" = cpd.id
+                  WHERE cpd."counterpartyId" = $2
+                    AND cpd."updatedAt" > $1
+                    AND cpdi."productId" = p.id
+              )
+           ORDER BY p."updatedAt" ASC`,
+          [lastSyncDate, validCounterpartyId]
+        )
+      : await pool.query(
+          'SELECT * FROM "Product" WHERE "updatedAt" > $1 ORDER BY "updatedAt" ASC',
+          [lastSyncDate]
+        );
+
+    const transformOptions = validCounterpartyId
+      ? {
+          priceTypeId,
+          priceTypeSlug,
+          ...(discountMap ? { discounts: discountMap } : {})
+        }
+      : undefined;
 
     const products = result.rows.map(p => {
       if (p.name.includes('RT12') || p.name.includes('Золота')) console.log('[GET /products] DB prices for:', p.name, p.prices); // Debug
-      const transformed = transformProductForUser(p as Product, user);
+      const transformed = transformProductForUser(p as Product, user, transformOptions);
       if (isAdmin) {
         return { ...transformed, prices: p.prices };
       }

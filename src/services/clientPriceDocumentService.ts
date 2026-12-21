@@ -14,29 +14,87 @@ export interface CreateClientPriceDocDto {
     }[];
 }
 
-const calculateClientFinalPrice = (
-    basePrice: number, 
-    discountPercent: number, 
+const FLOAT_EPSILON = 1e-9;
+
+export const calculateClientFinalPrice = (
+    basePrice: number,
+    discountPercent: number,
     roundingMethod: string = 'UP',
-    roundingValue?: number
+    roundingValue?: number | undefined
 ): number => {
+    if (!Number.isFinite(basePrice) || basePrice === 0) {
+        return 0;
+    }
+    if (!discountPercent || discountPercent === 0) {
+        return Math.round((basePrice + Number.EPSILON) * 100) / 100;
+    }
     const discountFactor = (100 - discountPercent) / 100;
     const raw = basePrice * discountFactor;
+    if (!Number.isFinite(raw) || raw === 0) {
+        return 0;
+    }
     let result = raw;
     if (roundingValue && roundingValue > 0) {
+        const scaled = raw / roundingValue;
         if (roundingMethod === 'DOWN') {
-            result = Math.floor(raw / roundingValue) * roundingValue;
+            result = Math.floor(scaled + FLOAT_EPSILON) * roundingValue;
         } else {
-            result = Math.ceil(raw / roundingValue) * roundingValue;
+            result = Math.ceil(scaled - FLOAT_EPSILON) * roundingValue;
         }
     } else {
+        const scaled = raw * 100;
         if (roundingMethod === 'DOWN') {
-            result = Math.floor(raw * 100) / 100;
+            result = Math.floor(scaled + FLOAT_EPSILON) / 100;
         } else {
-            result = Math.ceil(raw * 100) / 100;
+            result = Math.ceil(scaled - FLOAT_EPSILON) / 100;
         }
     }
-    return Math.round(result * 100) / 100;
+    return Math.round((result + Number.EPSILON) * 100) / 100;
+};
+
+export const resolveLiveBasePrice = (
+    rawProductPrices: any,
+    priceTypeSlug?: string | null,
+    priceTypeId?: string | null,
+    pjBasePrice?: number | null,
+    fallbackPrice: number = 0
+): number => {
+    let productPrices = rawProductPrices;
+    if (typeof productPrices === 'string') {
+        try {
+            productPrices = JSON.parse(productPrices);
+        } catch {
+            productPrices = null;
+        }
+    }
+
+    const hasNumericValue = (obj: any, key?: string | null): boolean => {
+        if (!obj || typeof obj !== 'object' || !key) return false;
+        const val = obj[key];
+        return val !== undefined && val !== null && String(val).trim() !== '' && !Number.isNaN(Number(val));
+    };
+
+    if (productPrices && typeof productPrices === 'object') {
+        if (hasNumericValue(productPrices, priceTypeSlug)) {
+            return Number(productPrices[priceTypeSlug!]);
+        }
+        if (hasNumericValue(productPrices, priceTypeId)) {
+            return Number(productPrices[priceTypeId!]);
+        }
+        if (!priceTypeSlug && !priceTypeId && hasNumericValue(productPrices, 'standard')) {
+            return Number(productPrices['standard']);
+        }
+    }
+
+    if (pjBasePrice !== undefined && pjBasePrice !== null && Number(pjBasePrice) > 0) {
+        return Number(pjBasePrice);
+    }
+
+    if (hasNumericValue(productPrices, 'standard')) {
+        return Number(productPrices['standard']);
+    }
+
+    return Number(fallbackPrice) || 0;
 };
 
 export class ClientPriceDocumentService {
@@ -91,12 +149,15 @@ export class ClientPriceDocumentService {
             SELECT 
                 cpd.*,
                 c.name as "counterpartyName",
-                pt.name as "priceTypeName",
+                COALESCE(c."priceTypeId", cpd."priceTypeId") as "effectivePriceTypeId",
+                COALESCE(cp_pt.name, doc_pt.name) as "priceTypeName",
+                COALESCE(cp_pt.slug, doc_pt.slug) as "effectivePriceTypeSlug",
                 u1.email as "createdByName",
                 u2.email as "postedByName"
             FROM "ClientPriceDocument" cpd
             JOIN "Counterparty" c ON cpd."counterpartyId" = c.id
-            LEFT JOIN "PriceType" pt ON cpd."priceTypeId" = pt.id
+            LEFT JOIN "PriceType" cp_pt ON c."priceTypeId" = cp_pt.id
+            LEFT JOIN "PriceType" doc_pt ON cpd."priceTypeId" = doc_pt.id
             LEFT JOIN "User" u1 ON cpd."createdBy" = u1.id
             LEFT JOIN "User" u2 ON cpd."postedBy" = u2.id
             WHERE cpd.id = $1 AND COALESCE(cpd."isDeleted", false) = false
@@ -106,32 +167,82 @@ export class ClientPriceDocumentService {
             throw new Error('Документ установки цін клієнта не знайдено');
         }
 
-        const itemsRes = await pool.query(`
+        const doc = docRes.rows[0];
+        const effectivePriceTypeId = doc.effectivePriceTypeId ? String(doc.effectivePriceTypeId).trim() : null;
+        const effectivePriceTypeSlug = doc.effectivePriceTypeSlug ? String(doc.effectivePriceTypeSlug).trim() : null;
+        const roundingMethod = doc.roundingMethod || 'UP';
+        const roundingValue = doc.roundingValue !== null && doc.roundingValue !== undefined ? Number(doc.roundingValue) : null;
+
+        let itemsQuery = `
             SELECT 
                 cpdi.*,
                 COALESCE(p.barcode, SUBSTRING(p.id::text, 1, 8)) as "productCode",
                 p.name as "productName",
                 p.unit as "productUnit",
-                COALESCE(p.category, 'Без категорії') as "category"
+                COALESCE(p.category, 'Без категорії') as "category",
+                p.prices as "productPrices"
+        `;
+        const itemsParams: any[] = [id];
+
+        if (effectivePriceTypeId) {
+            itemsQuery += `, COALESCE(pj."newPrice", 0) as "pjBasePrice"
+            FROM "ClientPriceDocumentItem" cpdi
+            JOIN "Product" p ON cpdi."productId" = p.id
+            LEFT JOIN (
+                SELECT DISTINCT ON ("productId") "productId", "newPrice"
+                FROM "PriceJournal"
+                WHERE "priceTypeId" = $2
+                ORDER BY "productId", "effectiveDate" DESC, "createdAt" DESC
+            ) pj ON pj."productId" = p.id
+            WHERE cpdi."documentId" = $1
+            ORDER BY COALESCE(p.category, 'Без категорії') ASC, p.name ASC`;
+            itemsParams.push(effectivePriceTypeId);
+        } else {
+            itemsQuery += `, 0 as "pjBasePrice"
             FROM "ClientPriceDocumentItem" cpdi
             JOIN "Product" p ON cpdi."productId" = p.id
             WHERE cpdi."documentId" = $1
-            ORDER BY COALESCE(p.category, 'Без категорії') ASC, p.name ASC
-        `, [id]);
+            ORDER BY COALESCE(p.category, 'Без категорії') ASC, p.name ASC`;
+        }
 
-        const doc = docRes.rows[0];
+        const itemsRes = await pool.query(itemsQuery, itemsParams);
+
+        const { effectivePriceTypeId: _eptId, effectivePriceTypeSlug: _eptSlug, ...cleanDoc } = doc;
 
         return {
-            ...doc,
-            roundingValue: doc.roundingValue !== null && doc.roundingValue !== undefined ? Number(doc.roundingValue) : null,
-            items: itemsRes.rows.map(item => ({
-                ...item,
-                category: item.category || 'Без категорії',
-                costPrice: Number(item.costPrice) || 0,
-                basePrice: Number(item.basePrice) || 0,
-                discountPercent: Number(item.discountPercent) || 0,
-                finalPrice: Number(item.finalPrice) || 0
-            }))
+            ...cleanDoc,
+            priceTypeId: effectivePriceTypeId || cleanDoc.priceTypeId,
+            roundingValue,
+            items: itemsRes.rows.map(item => {
+                const { productPrices, pjBasePrice, ...cleanItem } = item;
+                const savedBasePrice = Number(cleanItem.basePrice) || 0;
+                const savedFinalPrice = Number(cleanItem.finalPrice) || 0;
+                const discountPercent = Number(cleanItem.discountPercent) || 0;
+                const liveBasePrice = resolveLiveBasePrice(
+                    productPrices,
+                    effectivePriceTypeSlug,
+                    effectivePriceTypeId,
+                    pjBasePrice,
+                    savedBasePrice
+                );
+                const liveFinalPrice = calculateClientFinalPrice(
+                    liveBasePrice,
+                    discountPercent,
+                    roundingMethod,
+                    roundingValue || undefined
+                );
+
+                return {
+                    ...cleanItem,
+                    category: cleanItem.category || 'Без категорії',
+                    costPrice: Number(cleanItem.costPrice) || 0,
+                    basePrice: liveBasePrice,
+                    savedBasePrice,
+                    discountPercent,
+                    finalPrice: liveFinalPrice,
+                    savedFinalPrice
+                };
+            })
         };
     }
 
@@ -258,23 +369,16 @@ export class ClientPriceDocumentService {
             priceTypeName: counterparty.priceTypeName || 'Не призначено',
             items: itemsRes.rows.map(row => {
                 const costPrice = Number(row.costPrice) || 0;
-                const pjPrice = Number(row.pjBasePrice) || 0;
-                const pPrices = row.productPrices;
-
-                let basePrice = pjPrice;
-                if (!basePrice && pPrices && typeof pPrices === 'object') {
-                    if (validPriceTypeId && pPrices[validPriceTypeId] !== undefined) {
-                        basePrice = Number(pPrices[validPriceTypeId]) || 0;
-                    } else if (counterparty.priceTypeSlug && pPrices[counterparty.priceTypeSlug] !== undefined) {
-                        basePrice = Number(pPrices[counterparty.priceTypeSlug]) || 0;
-                    } else if (pPrices['standard'] !== undefined) {
-                        basePrice = Number(pPrices['standard']) || 0;
-                    }
-                }
+                const basePrice = resolveLiveBasePrice(
+                    row.productPrices,
+                    counterparty.priceTypeSlug,
+                    validPriceTypeId,
+                    row.pjBasePrice,
+                    0
+                );
 
                 const discountPercent = Number(row.currentDiscountPercent) || 0;
-                const discountFactor = (100 - discountPercent) / 100;
-                const finalPrice = Math.round(basePrice * discountFactor * 100) / 100;
+                const finalPrice = calculateClientFinalPrice(basePrice, discountPercent, 'UP');
 
                 return {
                     productId: row.productId,
@@ -437,9 +541,21 @@ export class ClientPriceDocumentService {
         try {
             await client.query('BEGIN');
 
-            const origRes = await client.query('SELECT * FROM "ClientPriceDocument" WHERE id = $1', [id]);
+            const origRes = await client.query(`
+                SELECT 
+                    cpd.*,
+                    COALESCE(c."priceTypeId", cpd."priceTypeId") as "effectivePriceTypeId",
+                    COALESCE(cp_pt.slug, doc_pt.slug) as "effectivePriceTypeSlug"
+                FROM "ClientPriceDocument" cpd
+                LEFT JOIN "Counterparty" c ON cpd."counterpartyId" = c.id
+                LEFT JOIN "PriceType" cp_pt ON c."priceTypeId" = cp_pt.id
+                LEFT JOIN "PriceType" doc_pt ON cpd."priceTypeId" = doc_pt.id
+                WHERE cpd.id = $1
+            `, [id]);
             if (origRes.rows.length === 0) throw new Error('Документ не знайдено');
             const orig = origRes.rows[0];
+            const effectivePriceTypeId = orig.effectivePriceTypeId ? String(orig.effectivePriceTypeId).trim() : null;
+            const effectivePriceTypeSlug = orig.effectivePriceTypeSlug ? String(orig.effectivePriceTypeSlug).trim() : null;
 
             const countRes = await client.query('SELECT COUNT(*) FROM "ClientPriceDocument"');
             const nextNum = Number(countRes.rows[0].count) + 1;
@@ -453,11 +569,49 @@ export class ClientPriceDocumentService {
                 )
                 VALUES ($1, NOW(), $2, $3, 'DRAFT', $4, $5, $6, $7, NOW(), NOW())
                 RETURNING *
-            `, [docNumber, orig.counterpartyId, orig.priceTypeId, `Копія (${orig.number}) ${orig.comment || ''}`.trim(), roundingMethod, roundingValue, userId || null]);
+            `, [docNumber, orig.counterpartyId, effectivePriceTypeId || orig.priceTypeId, `Копія (${orig.number}) ${orig.comment || ''}`.trim(), roundingMethod, roundingValue, userId || null]);
 
             const newDoc = newDocRes.rows[0];
 
-            const itemsRes = await client.query('SELECT * FROM "ClientPriceDocumentItem" WHERE "documentId" = $1 ORDER BY "sortOrder" ASC', [id]);
+            let copyItemsQuery = `
+                SELECT 
+                    cpdi.*,
+                    p.prices as "productPrices",
+                    pb."enterPrice" as "liveCostPrice"
+            `;
+            const copyItemsParams: any[] = [id];
+            if (effectivePriceTypeId) {
+                copyItemsQuery += `, COALESCE(pj."newPrice", 0) as "pjBasePrice"
+                FROM "ClientPriceDocumentItem" cpdi
+                JOIN "Product" p ON cpdi."productId" = p.id
+                LEFT JOIN (
+                    SELECT DISTINCT ON ("productId") "productId", "enterPrice"
+                    FROM "ProductBatch"
+                    ORDER BY "productId", "createdAt" DESC
+                ) pb ON pb."productId" = p.id
+                LEFT JOIN (
+                    SELECT DISTINCT ON ("productId") "productId", "newPrice"
+                    FROM "PriceJournal"
+                    WHERE "priceTypeId" = $2
+                    ORDER BY "productId", "effectiveDate" DESC, "createdAt" DESC
+                ) pj ON pj."productId" = p.id
+                WHERE cpdi."documentId" = $1
+                ORDER BY cpdi."sortOrder" ASC`;
+                copyItemsParams.push(effectivePriceTypeId);
+            } else {
+                copyItemsQuery += `, 0 as "pjBasePrice"
+                FROM "ClientPriceDocumentItem" cpdi
+                JOIN "Product" p ON cpdi."productId" = p.id
+                LEFT JOIN (
+                    SELECT DISTINCT ON ("productId") "productId", "enterPrice"
+                    FROM "ProductBatch"
+                    ORDER BY "productId", "createdAt" DESC
+                ) pb ON pb."productId" = p.id
+                WHERE cpdi."documentId" = $1
+                ORDER BY cpdi."sortOrder" ASC`;
+            }
+
+            const itemsRes = await client.query(copyItemsQuery, copyItemsParams);
 
             const uniqueMap = new Map<string, any>();
             for (const item of itemsRes.rows) {
@@ -468,12 +622,30 @@ export class ClientPriceDocumentService {
 
             let sortOrder = 0;
             for (const item of uniqueMap.values()) {
+                const liveCostPrice = item.liveCostPrice !== null && item.liveCostPrice !== undefined
+                    ? Number(item.liveCostPrice)
+                    : (Number(item.costPrice) || 0);
+                const liveBasePrice = resolveLiveBasePrice(
+                    item.productPrices,
+                    effectivePriceTypeSlug,
+                    effectivePriceTypeId,
+                    item.pjBasePrice,
+                    Number(item.basePrice) || 0
+                );
+                const discountPercent = Number(item.discountPercent) || 0;
+                const finalPrice = calculateClientFinalPrice(
+                    liveBasePrice,
+                    discountPercent,
+                    roundingMethod,
+                    roundingValue || undefined
+                );
+
                 await client.query(`
                     INSERT INTO "ClientPriceDocumentItem" (
                         "documentId", "productId", "costPrice", "basePrice", "discountPercent", "finalPrice", "sortOrder"
                     )
                     VALUES ($1, $2, $3, $4, $5, $6, $7)
-                `, [newDoc.id, item.productId, item.costPrice, item.basePrice, item.discountPercent, item.finalPrice, sortOrder++]);
+                `, [newDoc.id, item.productId, liveCostPrice, liveBasePrice, discountPercent, finalPrice, sortOrder++]);
             }
 
             await client.query('COMMIT');
@@ -598,21 +770,44 @@ export class ClientPriceDocumentService {
                 cdm.*, 
                 COALESCE(p.barcode, SUBSTRING(p.id::text, 1, 8)) as "productCode", 
                 p.name as "productName",
+                p.prices as "productPrices",
+                c."priceTypeId" as "counterpartyPriceTypeId",
+                pt.slug as "priceTypeSlug",
                 cpd."roundingMethod",
                 cpd."roundingValue",
-                cpdi."finalPrice"
+                cpdi."basePrice" as "savedBasePrice"
             FROM "CounterpartyDiscountMatrix" cdm
             JOIN "Product" p ON cdm."productId" = p.id
+            JOIN "Counterparty" c ON cdm."counterpartyId" = c.id
+            LEFT JOIN "PriceType" pt ON c."priceTypeId" = pt.id
             LEFT JOIN "ClientPriceDocument" cpd ON cdm."documentId" = cpd.id
             LEFT JOIN "ClientPriceDocumentItem" cpdi ON (cpdi."documentId" = cpd.id AND cpdi."productId" = cdm."productId")
             WHERE cdm."counterpartyId" = $1
         `, [counterpartyId]);
-        return res.rows.map(r => ({
-            ...r,
-            discountPercent: Number(r.discountPercent),
-            roundingMethod: r.roundingMethod || 'UP',
-            roundingValue: r.roundingValue !== null && r.roundingValue !== undefined ? Number(r.roundingValue) : undefined,
-            finalPrice: r.finalPrice !== null && r.finalPrice !== undefined ? Number(r.finalPrice) : undefined
-        }));
+        return res.rows.map(r => {
+            const { productPrices, counterpartyPriceTypeId, priceTypeSlug, savedBasePrice, ...rest } = r;
+            const discountPercent = Number(r.discountPercent) || 0;
+            const roundingMethod = r.roundingMethod || 'UP';
+            const roundingValue = r.roundingValue !== null && r.roundingValue !== undefined ? Number(r.roundingValue) : undefined;
+            const basePrice = resolveLiveBasePrice(
+                productPrices,
+                priceTypeSlug,
+                counterpartyPriceTypeId,
+                null,
+                Number(savedBasePrice) || 0
+            );
+            const finalPrice = discountPercent !== 0
+                ? calculateClientFinalPrice(basePrice, discountPercent, roundingMethod, roundingValue)
+                : basePrice;
+
+            return {
+                ...rest,
+                discountPercent,
+                roundingMethod,
+                roundingValue,
+                basePrice,
+                finalPrice
+            };
+        });
     }
 }
