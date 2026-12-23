@@ -1,4 +1,5 @@
 import { calculateClientFinalPrice, resolveLiveBasePrice } from '../services/clientPriceDocumentService.js';
+import { priceNoVatToWithVat } from './vatCalc.js';
 
 export interface Product {
     id: string;
@@ -14,6 +15,9 @@ export interface Product {
     price?: number; // external use
     basePrice?: number;
     discountPercent?: number;
+    priceTypeIsVat?: boolean;
+    priceNoVat?: number;
+    priceWithVat?: number;
     photos?: string[];
     deleted: boolean;
     updatedAt: Date;
@@ -34,6 +38,7 @@ export interface ActiveClientDiscount {
 export interface TransformProductOptions {
     priceTypeSlug?: string | null | undefined;
     priceTypeId?: string | null | undefined;
+    priceTypeIsVat?: boolean | undefined;
     discounts?: Record<string, ActiveClientDiscount> | undefined;
 }
 
@@ -63,25 +68,39 @@ export const transformProductForUser = (
     // 4. Apply active client discount if present
     const productIdStr = String(product.id || '');
     const discount = options?.discounts?.[productIdStr] || options?.discounts?.[productIdStr.toLowerCase()];
+    const isVat = Boolean(options?.priceTypeIsVat);
 
-    if (discount && discount.discountPercent !== 0) {
-        const finalPrice = calculateClientFinalPrice(
+    const finalPrice = (discount && discount.discountPercent !== 0)
+        ? calculateClientFinalPrice(
             basePrice,
             discount.discountPercent,
             discount.roundingMethod || 'UP',
             discount.roundingValue
-        );
+        )
+        : basePrice;
+
+    const vatFields = isVat
+        ? {
+            priceTypeIsVat: true,
+            priceNoVat: finalPrice,
+            priceWithVat: priceNoVatToWithVat(finalPrice)
+        }
+        : {};
+
+    if (discount && discount.discountPercent !== 0) {
         return {
             ...publicProduct,
             price: finalPrice,
             basePrice,
-            discountPercent: discount.discountPercent
+            discountPercent: discount.discountPercent,
+            ...vatFields
         };
     }
 
     // 5. Return product with base price
     return {
         ...publicProduct,
-        price: basePrice
+        price: finalPrice,
+        ...vatFields
     };
 };

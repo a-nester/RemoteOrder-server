@@ -1,4 +1,5 @@
 import pool from '../db.js';
+import { priceNoVatToWithVat } from '../utils/vatCalc.js';
 
 export interface CreateClientPriceDocDto {
     date?: string | Date;
@@ -106,12 +107,14 @@ export class ClientPriceDocumentService {
             SELECT 
                 cpd.*,
                 c.name as "counterpartyName",
-                pt.name as "priceTypeName",
+                COALESCE(cp_pt.name, doc_pt.name) as "priceTypeName",
+                COALESCE(cp_pt."isVat", doc_pt."isVat", FALSE) as "priceTypeIsVat",
                 u1.email as "createdByName",
                 u2.email as "postedByName"
             FROM "ClientPriceDocument" cpd
             JOIN "Counterparty" c ON cpd."counterpartyId" = c.id
-            LEFT JOIN "PriceType" pt ON cpd."priceTypeId" = pt.id
+            LEFT JOIN "PriceType" cp_pt ON c."priceTypeId" = cp_pt.id
+            LEFT JOIN "PriceType" doc_pt ON cpd."priceTypeId" = doc_pt.id
             LEFT JOIN "User" u1 ON cpd."createdBy" = u1.id
             LEFT JOIN "User" u2 ON cpd."postedBy" = u2.id
             WHERE COALESCE(cpd."isDeleted", false) = false
@@ -152,6 +155,7 @@ export class ClientPriceDocumentService {
                 COALESCE(c."priceTypeId", cpd."priceTypeId") as "effectivePriceTypeId",
                 COALESCE(cp_pt.name, doc_pt.name) as "priceTypeName",
                 COALESCE(cp_pt.slug, doc_pt.slug) as "effectivePriceTypeSlug",
+                COALESCE(cp_pt."isVat", doc_pt."isVat", FALSE) as "priceTypeIsVat",
                 u1.email as "createdByName",
                 u2.email as "postedByName"
             FROM "ClientPriceDocument" cpd
@@ -170,6 +174,7 @@ export class ClientPriceDocumentService {
         const doc = docRes.rows[0];
         const effectivePriceTypeId = doc.effectivePriceTypeId ? String(doc.effectivePriceTypeId).trim() : null;
         const effectivePriceTypeSlug = doc.effectivePriceTypeSlug ? String(doc.effectivePriceTypeSlug).trim() : null;
+        const priceTypeIsVat = Boolean(doc.priceTypeIsVat);
         const roundingMethod = doc.roundingMethod || 'UP';
         const roundingValue = doc.roundingValue !== null && doc.roundingValue !== undefined ? Number(doc.roundingValue) : null;
 
@@ -212,6 +217,7 @@ export class ClientPriceDocumentService {
         return {
             ...cleanDoc,
             priceTypeId: effectivePriceTypeId || cleanDoc.priceTypeId,
+            priceTypeIsVat,
             roundingValue,
             items: itemsRes.rows.map(item => {
                 const { productPrices, pjBasePrice, ...cleanItem } = item;
@@ -237,9 +243,12 @@ export class ClientPriceDocumentService {
                     category: cleanItem.category || 'Без категорії',
                     costPrice: Number(cleanItem.costPrice) || 0,
                     basePrice: liveBasePrice,
+                    basePriceWithVat: priceTypeIsVat ? priceNoVatToWithVat(liveBasePrice) : null,
                     savedBasePrice,
                     discountPercent,
                     finalPrice: liveFinalPrice,
+                    finalPriceNoVat: liveFinalPrice,
+                    finalPriceWithVat: priceTypeIsVat ? priceNoVatToWithVat(liveFinalPrice) : null,
                     savedFinalPrice
                 };
             })
@@ -263,7 +272,8 @@ export class ClientPriceDocumentService {
                 c."organizationId", 
                 COALESCE(o.categories, def_o.categories) as "orgCategories", 
                 pt.name as "priceTypeName", 
-                pt.slug as "priceTypeSlug"
+                pt.slug as "priceTypeSlug",
+                COALESCE(pt."isVat", FALSE) as "priceTypeIsVat"
             FROM "Counterparty" c
             LEFT JOIN "Organization" o ON c."organizationId" = o.id
             LEFT JOIN "Organization" def_o ON (def_o."isDefault" = TRUE OR def_o.id IS NOT NULL)
@@ -279,6 +289,7 @@ export class ClientPriceDocumentService {
 
         const counterparty = cpRes.rows[0];
         const validPriceTypeId = (counterparty.priceTypeId && String(counterparty.priceTypeId).trim()) ? String(counterparty.priceTypeId).trim() : null;
+        const priceTypeIsVat = Boolean(counterparty.priceTypeIsVat);
 
         // Parse organization categories if configured
         let orgCategoriesList: string[] = [];
@@ -367,6 +378,7 @@ export class ClientPriceDocumentService {
             counterpartyName: counterparty.name,
             priceTypeId: counterparty.priceTypeId || null,
             priceTypeName: counterparty.priceTypeName || 'Не призначено',
+            priceTypeIsVat,
             items: itemsRes.rows.map(row => {
                 const costPrice = Number(row.costPrice) || 0;
                 const basePrice = resolveLiveBasePrice(
@@ -388,8 +400,11 @@ export class ClientPriceDocumentService {
                     category: row.category || 'Без категорії',
                     costPrice,
                     basePrice,
+                    basePriceWithVat: priceTypeIsVat ? priceNoVatToWithVat(basePrice) : null,
                     discountPercent,
-                    finalPrice
+                    finalPrice,
+                    finalPriceNoVat: finalPrice,
+                    finalPriceWithVat: priceTypeIsVat ? priceNoVatToWithVat(finalPrice) : null
                 };
             })
         };
@@ -773,6 +788,7 @@ export class ClientPriceDocumentService {
                 p.prices as "productPrices",
                 c."priceTypeId" as "counterpartyPriceTypeId",
                 pt.slug as "priceTypeSlug",
+                COALESCE(pt."isVat", FALSE) as "priceTypeIsVat",
                 cpd."roundingMethod",
                 cpd."roundingValue",
                 cpdi."basePrice" as "savedBasePrice"
@@ -789,6 +805,7 @@ export class ClientPriceDocumentService {
             const discountPercent = Number(r.discountPercent) || 0;
             const roundingMethod = r.roundingMethod || 'UP';
             const roundingValue = r.roundingValue !== null && r.roundingValue !== undefined ? Number(r.roundingValue) : undefined;
+            const priceTypeIsVat = Boolean(r.priceTypeIsVat);
             const basePrice = resolveLiveBasePrice(
                 productPrices,
                 priceTypeSlug,
@@ -802,11 +819,15 @@ export class ClientPriceDocumentService {
 
             return {
                 ...rest,
+                priceTypeIsVat,
                 discountPercent,
                 roundingMethod,
                 roundingValue,
                 basePrice,
-                finalPrice
+                basePriceWithVat: priceTypeIsVat ? priceNoVatToWithVat(basePrice) : null,
+                finalPrice,
+                finalPriceNoVat: finalPrice,
+                finalPriceWithVat: priceTypeIsVat ? priceNoVatToWithVat(finalPrice) : null
             };
         });
     }

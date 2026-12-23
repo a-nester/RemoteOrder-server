@@ -87,11 +87,12 @@ router.get('/products', async (req: Request, res: Response) => {
 
     let priceTypeId: string | null = null;
     let priceTypeSlug: string | null = null;
+    let priceTypeIsVat = false;
     let discountMap: Record<string, ActiveClientDiscount> | undefined;
 
     if (validCounterpartyId) {
       const cpRes = await pool.query(`
-        SELECT c."priceTypeId", pt.slug as "priceTypeSlug"
+        SELECT c."priceTypeId", pt.slug as "priceTypeSlug", COALESCE(pt."isVat", FALSE) as "priceTypeIsVat"
         FROM "Counterparty" c
         LEFT JOIN "PriceType" pt ON c."priceTypeId" = pt.id
         WHERE c.id = $1
@@ -99,6 +100,7 @@ router.get('/products', async (req: Request, res: Response) => {
       if (cpRes.rows.length > 0) {
         priceTypeId = cpRes.rows[0].priceTypeId || null;
         priceTypeSlug = cpRes.rows[0].priceTypeSlug || null;
+        priceTypeIsVat = Boolean(cpRes.rows[0].priceTypeIsVat);
       }
 
       const activeDiscounts = await ClientPriceDocumentService.getActiveDiscounts(validCounterpartyId);
@@ -143,6 +145,7 @@ router.get('/products', async (req: Request, res: Response) => {
       ? {
           priceTypeId,
           priceTypeSlug,
+          priceTypeIsVat,
           ...(discountMap ? { discounts: discountMap } : {})
         }
       : undefined;
