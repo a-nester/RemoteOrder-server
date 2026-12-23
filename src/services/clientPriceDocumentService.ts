@@ -75,9 +75,14 @@ export const resolveLiveBasePrice = (
         return val !== undefined && val !== null && String(val).trim() !== '' && !Number.isNaN(Number(val));
     };
 
+    const trimmedSlug = priceTypeSlug ? priceTypeSlug.trim() : null;
+
     if (productPrices && typeof productPrices === 'object') {
         if (hasNumericValue(productPrices, priceTypeSlug)) {
             return Number(productPrices[priceTypeSlug!]);
+        }
+        if (trimmedSlug && trimmedSlug !== priceTypeSlug && hasNumericValue(productPrices, trimmedSlug)) {
+            return Number(productPrices[trimmedSlug]);
         }
         if (hasNumericValue(productPrices, priceTypeId)) {
             return Number(productPrices[priceTypeId!]);
@@ -91,7 +96,9 @@ export const resolveLiveBasePrice = (
         return Number(pjBasePrice);
     }
 
-    if (hasNumericValue(productPrices, 'standard')) {
+    // Do NOT silently fall back to 'standard' when a specific priceType is assigned —
+    // matches OrderForm (price.utils.ts) so missing prices for e.g. "РРТ+ПДВ" don't show "РРТ".
+    if (!priceTypeSlug && !priceTypeId && hasNumericValue(productPrices, 'standard')) {
         return Number(productPrices['standard']);
     }
 
@@ -173,7 +180,9 @@ export class ClientPriceDocumentService {
 
         const doc = docRes.rows[0];
         const effectivePriceTypeId = doc.effectivePriceTypeId ? String(doc.effectivePriceTypeId).trim() : null;
-        const effectivePriceTypeSlug = doc.effectivePriceTypeSlug ? String(doc.effectivePriceTypeSlug).trim() : null;
+        const effectivePriceTypeSlug = doc.effectivePriceTypeSlug !== null && doc.effectivePriceTypeSlug !== undefined && String(doc.effectivePriceTypeSlug).length > 0
+            ? String(doc.effectivePriceTypeSlug)
+            : null;
         const priceTypeIsVat = Boolean(doc.priceTypeIsVat);
         const roundingMethod = doc.roundingMethod || 'UP';
         const roundingValue = doc.roundingValue !== null && doc.roundingValue !== undefined ? Number(doc.roundingValue) : null;
@@ -185,7 +194,8 @@ export class ClientPriceDocumentService {
                 p.name as "productName",
                 p.unit as "productUnit",
                 COALESCE(p.category, 'Без категорії') as "category",
-                p.prices as "productPrices"
+                p.prices as "productPrices",
+                pb."enterPrice" as "liveCostPrice"
         `;
         const itemsParams: any[] = [id];
 
@@ -193,6 +203,11 @@ export class ClientPriceDocumentService {
             itemsQuery += `, COALESCE(pj."newPrice", 0) as "pjBasePrice"
             FROM "ClientPriceDocumentItem" cpdi
             JOIN "Product" p ON cpdi."productId" = p.id
+            LEFT JOIN (
+                SELECT DISTINCT ON ("productId") "productId", "enterPrice"
+                FROM "ProductBatch"
+                ORDER BY "productId", "createdAt" DESC
+            ) pb ON pb."productId" = p.id
             LEFT JOIN (
                 SELECT DISTINCT ON ("productId") "productId", "newPrice"
                 FROM "PriceJournal"
@@ -206,6 +221,11 @@ export class ClientPriceDocumentService {
             itemsQuery += `, 0 as "pjBasePrice"
             FROM "ClientPriceDocumentItem" cpdi
             JOIN "Product" p ON cpdi."productId" = p.id
+            LEFT JOIN (
+                SELECT DISTINCT ON ("productId") "productId", "enterPrice"
+                FROM "ProductBatch"
+                ORDER BY "productId", "createdAt" DESC
+            ) pb ON pb."productId" = p.id
             WHERE cpdi."documentId" = $1
             ORDER BY COALESCE(p.category, 'Без категорії') ASC, p.name ASC`;
         }
@@ -220,16 +240,22 @@ export class ClientPriceDocumentService {
             priceTypeIsVat,
             roundingValue,
             items: itemsRes.rows.map(item => {
-                const { productPrices, pjBasePrice, ...cleanItem } = item;
+                const { productPrices, pjBasePrice, liveCostPrice, ...cleanItem } = item;
                 const savedBasePrice = Number(cleanItem.basePrice) || 0;
                 const savedFinalPrice = Number(cleanItem.finalPrice) || 0;
                 const discountPercent = Number(cleanItem.discountPercent) || 0;
+                const resolvedCostPrice = liveCostPrice !== null && liveCostPrice !== undefined
+                    ? Number(liveCostPrice)
+                    : (Number(cleanItem.costPrice) || 0);
+                // When a specific priceType is assigned, missing price in Product.prices/PriceJournal resolves to 0
+                // instead of keeping a stale savedBasePrice from an older priceType.
+                const fallbackBase = effectivePriceTypeId ? 0 : savedBasePrice;
                 const liveBasePrice = resolveLiveBasePrice(
                     productPrices,
                     effectivePriceTypeSlug,
                     effectivePriceTypeId,
                     pjBasePrice,
-                    savedBasePrice
+                    fallbackBase
                 );
                 const liveFinalPrice = calculateClientFinalPrice(
                     liveBasePrice,
@@ -241,7 +267,7 @@ export class ClientPriceDocumentService {
                 return {
                     ...cleanItem,
                     category: cleanItem.category || 'Без категорії',
-                    costPrice: Number(cleanItem.costPrice) || 0,
+                    costPrice: resolvedCostPrice,
                     basePrice: liveBasePrice,
                     basePriceWithVat: priceTypeIsVat ? priceNoVatToWithVat(liveBasePrice) : null,
                     savedBasePrice,
@@ -570,7 +596,9 @@ export class ClientPriceDocumentService {
             if (origRes.rows.length === 0) throw new Error('Документ не знайдено');
             const orig = origRes.rows[0];
             const effectivePriceTypeId = orig.effectivePriceTypeId ? String(orig.effectivePriceTypeId).trim() : null;
-            const effectivePriceTypeSlug = orig.effectivePriceTypeSlug ? String(orig.effectivePriceTypeSlug).trim() : null;
+            const effectivePriceTypeSlug = orig.effectivePriceTypeSlug !== null && orig.effectivePriceTypeSlug !== undefined && String(orig.effectivePriceTypeSlug).length > 0
+                ? String(orig.effectivePriceTypeSlug)
+                : null;
 
             const countRes = await client.query('SELECT COUNT(*) FROM "ClientPriceDocument"');
             const nextNum = Number(countRes.rows[0].count) + 1;
