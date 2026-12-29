@@ -5,7 +5,9 @@ import { getUserAllowedTerritories } from '../utils/userUtils.js';
 
 const router = Router();
 
-router.use(adminAuth);
+// Scope adminAuth ONLY to counterparty endpoints so other /api/* routers mounted after this one
+// (such as /api/billing/*, /api/super-admin/*, etc.) are never intercepted.
+router.use(['/counterparty-groups', '/counterparties'], adminAuth);
 
 // --- GROUPS ---
 

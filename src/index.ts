@@ -99,6 +99,7 @@ app.use(express.static(clientBuildPath));
 // Routes
 
 app.use('/api/auth', authRoutes);
+app.use('/api/billing', billingRoutes);
 app.use('/api', syncRoutes);
 app.use('/api/admin/users', usersRoutes);
 app.use('/api/admin/backups', backupRoutes);
@@ -124,7 +125,6 @@ app.use('/api/inventory-count', inventoryCountRoutes);
 app.use('/api/stock-transfers', stockTransferRoutes);
 app.use('/api/route-sheets', routeSheetRoutes);
 app.use('/api/super-admin', superAdminRoutes);
-app.use('/api/billing', billingRoutes);
 
 // Health check
 app.get('/health', (req, res) => {

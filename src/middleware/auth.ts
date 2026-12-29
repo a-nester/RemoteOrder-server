@@ -125,7 +125,10 @@ export const adminAuth = async (req: AuthRequest, res: Response, next: NextFunct
                     () => next()
                 );
             }
-        } catch (e) {
+        } catch (e: any) {
+            if (e?.name !== 'JsonWebTokenError' && e?.name !== 'TokenExpiredError') {
+                console.error('adminAuth verification/enrichment error:', e);
+            }
             // Invalid token, continue to secret check
         }
     }
