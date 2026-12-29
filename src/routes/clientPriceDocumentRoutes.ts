@@ -19,9 +19,8 @@ const router = Router();
 // and allow mobile/client users to read active discounts for their own counterpartyId.
 const discountsAuth = async (req: AuthRequest, res: Response, next: NextFunction): Promise<any> => {
     const adminSecret = req.headers['x-admin-secret'];
-    if (adminSecret && adminSecret === process.env.ADMIN_SECRET) {
-        req.user = { role: 'admin', warehouseId: null, visibleWarehouses: [], permissions: {} };
-        return next();
+    if (adminSecret && process.env.ADMIN_SECRET && adminSecret === process.env.ADMIN_SECRET) {
+        return adminAuth(req, res, next);
     }
     return userAuth(req, res, () => {
         const user = req.user;
@@ -29,7 +28,8 @@ const discountsAuth = async (req: AuthRequest, res: Response, next: NextFunction
             res.status(401).json({ error: 'Unauthorized' });
             return;
         }
-        if (user.role === 'admin' || user.role === 'manager') {
+        const role = String(user.role || '').toLowerCase();
+        if (role === 'admin' || role === 'manager' || role === 'super_admin') {
             next();
             return;
         }

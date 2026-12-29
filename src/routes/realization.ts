@@ -385,7 +385,7 @@ router.patch('/:id/official-docs', userAuth, async (req, res) => {
             await client.query(
                 `INSERT INTO "TtnPreset" ("type", "value", "meta", "lastUsedAt")
                  VALUES ('driver', $1, $2::jsonb, NOW())
-                 ON CONFLICT ("type", "value") DO UPDATE
+                 ON CONFLICT ("tenantId", "type", "value") DO UPDATE
                  SET "meta" = CASE
                          WHEN COALESCE($2::jsonb->>'position', '') != '' THEN $2::jsonb
                          ELSE "TtnPreset"."meta"
@@ -400,7 +400,7 @@ router.patch('/:id/official-docs', userAuth, async (req, res) => {
             await client.query(
                 `INSERT INTO "TtnPreset" ("type", "value", "meta", "lastUsedAt")
                  VALUES ('vehicle', $1, $2::jsonb, NOW())
-                 ON CONFLICT ("type", "value") DO UPDATE
+                 ON CONFLICT ("tenantId", "type", "value") DO UPDATE
                  SET "meta" = $2::jsonb,
                      "lastUsedAt" = NOW()`,
                 [

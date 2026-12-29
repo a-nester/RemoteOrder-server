@@ -11,7 +11,8 @@ router.use(userAuth);
 router.get('/', async (req: Request, res: Response) => {
     try {
         const user = (req as AuthRequest).user;
-        if (user && user.role !== 'admin') {
+        const userRole = String(user?.role || '').toLowerCase();
+        if (!user || (userRole !== 'admin' && userRole !== 'super_admin')) {
             return res.status(403).json({ error: 'Access denied. Admin rights required.' });
         }
 

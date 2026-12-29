@@ -6,11 +6,19 @@ import crypto from 'crypto';
 import { execFile } from 'child_process';
 import util from 'util';
 import pool from '../db.js';
+import { getCurrentTenantId, runWithSystemContext, runWithTenantContext } from '../context/tenantContext.js';
+import { TENANT_SCOPED_TABLES } from '../migrations/134_add_multitenancy_and_rls.js';
 
 const execFileAsync = util.promisify(execFile);
 
 const BACKUP_DIR = path.join(process.cwd(), 'backups');
 const TELEGRAM_MAX_FILE_BYTES = 50 * 1024 * 1024; // Telegram Bot API 50 MB limit
+
+const getTenantBackupPrefix = (tenantId?: string | null): string =>
+  tenantId ? `tenant_${tenantId.slice(0, 8)}_` : '';
+
+const getTelegramSettingsId = (tenantId?: string | null): string =>
+  tenantId ? `telegram:${tenantId}` : 'telegram';
 
 // Ensure local backup directory exists
 if (!fs.existsSync(BACKUP_DIR)) {
@@ -48,7 +56,9 @@ export const BackupService = {
    * Reads Telegram backup settings from PostgreSQL "BackupSettings" table,
    * falling back to TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID environment variables.
    */
-  getTelegramSettings: async (): Promise<TelegramBackupSettings> => {
+  getTelegramSettings: async (tenantId?: string | null): Promise<TelegramBackupSettings> => {
+    const effectiveTenantId = tenantId ?? getCurrentTenantId();
+    const settingsId = getTelegramSettingsId(effectiveTenantId);
     let dbToken = '';
     let dbChatId = '';
     let updatedAt: string | null = null;
@@ -57,7 +67,10 @@ export const BackupService = {
       const res = await pool.query(
         `SELECT "telegramBotToken", "telegramChatId", "updatedAt"
          FROM "BackupSettings"
-         WHERE "id" = 'telegram'`
+         WHERE "id" = $1 OR "id" = 'telegram'
+         ORDER BY CASE WHEN "id" = $1 THEN 0 ELSE 1 END
+         LIMIT 1`,
+        [settingsId]
       );
       if (res.rows.length > 0) {
         dbToken = (res.rows[0].telegramBotToken || '').trim();
@@ -68,8 +81,10 @@ export const BackupService = {
       console.warn('Could not read BackupSettings table, falling back to env vars:', err);
     }
 
-    const telegramBotToken = dbToken || (process.env.TELEGRAM_BOT_TOKEN || '').trim();
-    const telegramChatId = dbChatId || (process.env.TELEGRAM_CHAT_ID || '').trim();
+    // Only fall back to global env vars for system backups (no tenantId) or if DB has no tenant-specific value yet
+    const allowEnvFallback = !effectiveTenantId;
+    const telegramBotToken = dbToken || (allowEnvFallback ? (process.env.TELEGRAM_BOT_TOKEN || '').trim() : '');
+    const telegramChatId = dbChatId || (allowEnvFallback ? (process.env.TELEGRAM_CHAT_ID || '').trim() : '');
 
     return {
       telegramBotToken,
@@ -80,33 +95,27 @@ export const BackupService = {
   },
 
   /**
-   * Saves Telegram backup settings to PostgreSQL "BackupSettings" table.
+   * Saves Telegram backup settings to PostgreSQL "BackupSettings" table (scoped per tenant).
    */
   saveTelegramSettings: async (
     telegramBotToken: string,
-    telegramChatId: string
+    telegramChatId: string,
+    tenantId?: string | null
   ): Promise<TelegramBackupSettings> => {
+    const effectiveTenantId = tenantId ?? getCurrentTenantId();
+    const settingsId = getTelegramSettingsId(effectiveTenantId);
     const cleanToken = (telegramBotToken || '').trim();
     const cleanChatId = (telegramChatId || '').trim();
 
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS "BackupSettings" (
-        "id" VARCHAR(50) PRIMARY KEY,
-        "telegramBotToken" TEXT NOT NULL DEFAULT '',
-        "telegramChatId" VARCHAR(100) NOT NULL DEFAULT '',
-        "updatedAt" TIMESTAMP WITH TIME ZONE DEFAULT NOW()
-      );
-    `);
-
     const res = await pool.query(
       `INSERT INTO "BackupSettings" ("id", "telegramBotToken", "telegramChatId", "updatedAt")
-       VALUES ('telegram', $1, $2, NOW())
+       VALUES ($1, $2, $3, NOW())
        ON CONFLICT ("id") DO UPDATE
        SET "telegramBotToken" = EXCLUDED."telegramBotToken",
            "telegramChatId" = EXCLUDED."telegramChatId",
            "updatedAt" = NOW()
        RETURNING "telegramBotToken", "telegramChatId", "updatedAt"`,
-      [cleanToken, cleanChatId]
+      [settingsId, cleanToken, cleanChatId]
     );
 
     const row = res.rows[0];
@@ -120,15 +129,15 @@ export const BackupService = {
 
   /**
    * Sends a backup buffer to a configured Telegram chat/channel via Bot API (sendDocument).
-   * Reads credentials from BackupSettings table (with fallback to env vars).
-   * Optional: TELEGRAM_THREAD_ID for forum topic messages.
+   * Reads credentials from BackupSettings table (with fallback to env vars for system backups).
    */
   sendToTelegram: async (
     filename: string,
     fileBuffer: Buffer,
-    caption: string
+    caption: string,
+    tenantId?: string | null
   ): Promise<TelegramSendResult> => {
-    const settings = await BackupService.getTelegramSettings();
+    const settings = await BackupService.getTelegramSettings(tenantId);
     const botToken = settings.telegramBotToken;
     const chatId = settings.telegramChatId;
     const threadId = process.env.TELEGRAM_THREAD_ID?.trim();
@@ -232,59 +241,63 @@ export const BackupService = {
   },
 
   /**
-   * Generates a compressed SQL dump of the database, saves it to local disk,
-   * and sends a copy to Telegram (if configured).
-   * Never stores backup blobs inside PostgreSQL to avoid DB bloat and recursion.
+   * Generates a compressed SQL dump.
+   * - When `tenantId` is provided (tenant_admin): exports ONLY that tenant's rows via RLS.
+   * - When `tenantId` is null/omitted (system cron / super_admin): performs full DB pg_dump.
    */
-  createBackup: async (): Promise<BackupFileInfo> => {
+  createBackup: async (tenantId?: string | null): Promise<BackupFileInfo> => {
+    const effectiveTenantId = tenantId ?? null;
+    const prefix = getTenantBackupPrefix(effectiveTenantId);
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const filename = `backup_${timestamp}.sql.gz`;
+    const filename = `${prefix}backup_${timestamp}.sql.gz`;
     const filePath = path.join(BACKUP_DIR, filename);
 
-    // Ensure local backup directory exists
     if (!fs.existsSync(BACKUP_DIR)) {
       fs.mkdirSync(BACKUP_DIR, { recursive: true });
     }
 
-    // Try pg_dump first via execFile (no shell, so quotes around "DatabaseBackup" are preserved!)
     let sqlDumpContent = '';
-    const dbUrl = process.env.DATABASE_URL;
 
-    try {
-      if (dbUrl) {
-        const { stdout } = await execFileAsync(
-          'pg_dump',
-          ['--exclude-table=public."DatabaseBackup"', dbUrl],
-          { maxBuffer: 100 * 1024 * 1024 }
-        );
-        sqlDumpContent = stdout;
-      }
-    } catch (e) {
-      console.warn(
-        'pg_dump binary unavailable or failed, using native Node fallback dumper...',
-        e instanceof Error ? e.message : String(e)
+    if (effectiveTenantId) {
+      // Tenant-isolated dump strictly via RLS
+      sqlDumpContent = await runWithTenantContext(
+        { tenantId: effectiveTenantId, bypassRls: false },
+        () => BackupService.generateTenantSqlDump(effectiveTenantId)
       );
+    } else {
+      // Full system backup (automated cron or super_admin)
+      const dbUrl = process.env.DATABASE_URL;
+      try {
+        if (dbUrl) {
+          const { stdout } = await execFileAsync(
+            'pg_dump',
+            ['--exclude-table=public."DatabaseBackup"', dbUrl],
+            { maxBuffer: 100 * 1024 * 1024 }
+          );
+          sqlDumpContent = stdout;
+        }
+      } catch (e) {
+        console.warn(
+          'pg_dump binary unavailable or failed, using native Node fallback dumper...',
+          e instanceof Error ? e.message : String(e)
+        );
+      }
+
+      if (!sqlDumpContent) {
+        sqlDumpContent = await runWithSystemContext(() => BackupService.generateNativeSqlDump());
+      }
     }
 
-    if (!sqlDumpContent) {
-      // Fallback: Dump tables directly using PostgreSQL metadata
-      sqlDumpContent = await BackupService.generateNativeSqlDump();
-    }
-
-    // Compress to gzip buffer
     const compressedBuffer = zlib.gzipSync(Buffer.from(sqlDumpContent, 'utf-8'));
 
-    // Write to local disk cache
     fs.writeFileSync(filePath, compressedBuffer);
     const stats = fs.statSync(filePath);
     const createdAt = new Date().toISOString();
 
-    // Deliver copy to Telegram (non-blocking for local backup availability)
-    const caption = `📦 RemoteOrder DB Backup\n📅 ${createdAt.replace('T', ' ').slice(0, 19)} UTC\n💾 ${formatBytes(stats.size)}`;
-    const tgResult = await BackupService.sendToTelegram(filename, compressedBuffer, caption);
+    const caption = `📦 RemoteOrder DB Backup${effectiveTenantId ? ` (${effectiveTenantId.slice(0, 8)})` : ''}\n📅 ${createdAt.replace('T', ' ').slice(0, 19)} UTC\n💾 ${formatBytes(stats.size)}`;
+    const tgResult = await BackupService.sendToTelegram(filename, compressedBuffer, caption, effectiveTenantId);
 
-    // Run local disk retention cleanup (keep latest 7 backups)
-    await BackupService.cleanupOldBackups(7);
+    await BackupService.cleanupOldBackups(7, effectiveTenantId);
 
     const result: BackupFileInfo = {
       filename,
@@ -296,6 +309,56 @@ export const BackupService = {
       result.telegramError = tgResult.error;
     }
     return result;
+  },
+
+  /**
+   * Generates a tenant-scoped SQL dump containing ONLY rows visible under current tenant RLS.
+   */
+  generateTenantSqlDump: async (tenantId: string): Promise<string> => {
+    const client = await pool.connect();
+    try {
+      let dump = `-- RemoteOrder Tenant Backup (${tenantId})\n-- Date: ${new Date().toISOString()}\n\n`;
+
+      const existingTablesRes = await client.query(`
+        SELECT table_name
+        FROM information_schema.tables
+        WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+      `);
+      const existingSet = new Set(existingTablesRes.rows.map((r: any) => r.table_name));
+
+      for (const tableName of TENANT_SCOPED_TABLES) {
+        if (!existingSet.has(tableName) || tableName === 'BackupSettings' || tableName === 'DocumentLock') {
+          continue;
+        }
+        const dataRes = await client.query(`SELECT * FROM "${tableName}"`);
+        if (dataRes.rows.length === 0) continue;
+
+        dump += `-- Table: "${tableName}"\n`;
+        const columns = Object.keys(dataRes.rows[0]);
+        const colNames = columns.map((c) => `"${c}"`).join(', ');
+
+        for (const dataRow of dataRes.rows) {
+          const values = columns
+            .map((col) => {
+              const val = dataRow[col];
+              if (val === null || val === undefined) return 'NULL';
+              if (typeof val === 'number' || typeof val === 'boolean') return val;
+              if (val instanceof Date) return `'${val.toISOString()}'`;
+              if (Buffer.isBuffer(val)) return `'\\x${val.toString('hex')}'::bytea`;
+              if (typeof val === 'object') return `'${JSON.stringify(val).replace(/'/g, "''")}'::jsonb`;
+              return `'${String(val).replace(/'/g, "''")}'`;
+            })
+            .join(', ');
+
+          dump += `INSERT INTO "${tableName}" (${colNames}) VALUES (${values}) ON CONFLICT DO NOTHING;\n`;
+        }
+        dump += `\n`;
+      }
+
+      return dump;
+    } finally {
+      client.release();
+    }
   },
 
   /**
@@ -350,23 +413,28 @@ export const BackupService = {
   },
 
   /**
-   * Lists all existing backup files from local disk.
+   * Lists existing backup files from local disk, filtered to tenant prefix when tenantId is set.
    */
-  listBackups: async (): Promise<BackupFileInfo[]> => {
+  listBackups: async (tenantId?: string | null): Promise<BackupFileInfo[]> => {
     const backups: BackupFileInfo[] = [];
+    const prefix = getTenantBackupPrefix(tenantId);
 
     if (fs.existsSync(BACKUP_DIR)) {
       const files = fs.readdirSync(BACKUP_DIR);
       for (const file of files) {
-        if (file.endsWith('.sql.gz') || file.endsWith('.sql')) {
-          const filePath = path.join(BACKUP_DIR, file);
-          const stats = fs.statSync(filePath);
-          backups.push({
-            filename: file,
-            size: stats.size,
-            createdAt: stats.mtime.toISOString(),
-          });
+        if (!(file.endsWith('.sql.gz') || file.endsWith('.sql'))) continue;
+        if (tenantId) {
+          if (!file.startsWith(prefix)) continue;
+        } else {
+          if (file.startsWith('tenant_')) continue;
         }
+        const filePath = path.join(BACKUP_DIR, file);
+        const stats = fs.statSync(filePath);
+        backups.push({
+          filename: file,
+          size: stats.size,
+          createdAt: stats.mtime.toISOString(),
+        });
       }
     }
 
@@ -376,10 +444,13 @@ export const BackupService = {
   },
 
   /**
-   * Deletes a backup file from local disk cache.
+   * Deletes a backup file from local disk cache (enforcing tenant ownership when tenantId is set).
    */
-  deleteBackup: async (filename: string): Promise<boolean> => {
+  deleteBackup: async (filename: string, tenantId?: string | null): Promise<boolean> => {
     const safeFilename = path.basename(filename);
+    if (tenantId && !safeFilename.startsWith(getTenantBackupPrefix(tenantId))) {
+      return false;
+    }
     const filePath = path.join(BACKUP_DIR, safeFilename);
 
     if (fs.existsSync(filePath)) {
@@ -391,10 +462,13 @@ export const BackupService = {
   },
 
   /**
-   * Returns the local file path for downloading a backup.
+   * Returns the local file path for downloading a backup (enforcing tenant ownership when tenantId is set).
    */
-  getBackupFilePath: async (filename: string): Promise<string | null> => {
+  getBackupFilePath: async (filename: string, tenantId?: string | null): Promise<string | null> => {
     const safeFilename = path.basename(filename);
+    if (tenantId && !safeFilename.startsWith(getTenantBackupPrefix(tenantId))) {
+      return null;
+    }
     const filePath = path.join(BACKUP_DIR, safeFilename);
 
     if (fs.existsSync(filePath)) {
@@ -407,15 +481,15 @@ export const BackupService = {
   /**
    * Cleans up old local disk backups beyond retainCount (default 7 files).
    */
-  cleanupOldBackups: async (retainCount = 7): Promise<number> => {
-    const backups = await BackupService.listBackups();
+  cleanupOldBackups: async (retainCount = 7, tenantId?: string | null): Promise<number> => {
+    const backups = await BackupService.listBackups(tenantId);
     if (backups.length <= retainCount) return 0;
 
     const toDelete = backups.slice(retainCount);
     let deletedCount = 0;
 
     for (const b of toDelete) {
-      if (await BackupService.deleteBackup(b.filename)) {
+      if (await BackupService.deleteBackup(b.filename, tenantId)) {
         deletedCount++;
       }
     }

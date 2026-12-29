@@ -1,4 +1,5 @@
 import { PriceService, PriceSetParams } from '../services/priceService.js';
+import pool from '../db.js';
 
 export class PriceController {
     // POST /api/prices/set
@@ -25,7 +26,7 @@ export class PriceController {
                 params.effectiveDate = new Date(effectiveDate);
             }
 
-            const result = await PriceService.setPrice(req.dbClient || require('../db.js').default, params);
+            const result = await PriceService.setPrice(req.dbClient || pool, params);
 
             res.json({ success: true, data: result });
         } catch (error) {

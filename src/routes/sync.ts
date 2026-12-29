@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import pool from '../db.js';
 import { userAuth, AuthRequest } from '../middleware/auth.js';
 import { getJwtSecret } from '../utils/jwtSecret.js';
+import { runWithSystemContext, runWithTenantContext } from '../context/tenantContext.js';
 import jwt from 'jsonwebtoken';
 
 const router = Router();
@@ -66,6 +67,7 @@ router.get('/products', async (req: Request, res: Response) => {
     let isAdmin = hasValidAdminSecret;
     let authenticated = hasValidAdminSecret;
     let decodedRole: string | null = hasValidAdminSecret ? 'admin' : null;
+    let tenantId: string | null = null;
 
     if (!authenticated && authHeader && authHeader.startsWith('Bearer ')) {
       const token = authHeader.split(' ')[1];
@@ -74,6 +76,7 @@ router.get('/products', async (req: Request, res: Response) => {
           const decoded = jwt.verify(token, getJwtSecret()) as any;
           authenticated = true;
           decodedRole = String(decoded.role || '').toLowerCase();
+          tenantId = decoded.tenantId ? String(decoded.tenantId) : null;
           // Admin / manager web & desktop clients see all price profiles for forms
           isAdmin = decodedRole === 'admin' || decodedRole === 'manager' || decodedRole === 'super_admin';
 
@@ -92,95 +95,110 @@ router.get('/products', async (req: Request, res: Response) => {
       return res.status(401).json({ error: 'Authentication required' });
     }
 
-    // Fetch user if userId is provided (Simulated Auth or decoded from token)
-    // In real app, extracting User from JWT middleware is better.
+    // Fetch user & tenantId inside system context (safe for legacy tokens without tenantId)
     let user: User | undefined;
-    if (userId) {
-      const userResult = await pool.query('SELECT * FROM "User" WHERE id = $1', [userId]);
-      if (userResult.rows.length > 0) {
-        user = userResult.rows[0];
-      }
-    }
-
-    // Resolve counterparty price type & active client discounts (for mobile app sync)
-    const rawCounterpartyId =
-      (typeof queryCounterpartyId === 'string' && queryCounterpartyId.trim())
-        ? queryCounterpartyId.trim()
-        : (user?.counterpartyId ? String(user.counterpartyId).trim() : null);
-    const validCounterpartyId = rawCounterpartyId && UUID_REGEX.test(rawCounterpartyId) ? rawCounterpartyId : null;
-
-    let priceTypeId: string | null = null;
-    let priceTypeSlug: string | null = null;
-    let priceTypeIsVat = false;
-    let discountMap: Record<string, ActiveClientDiscount> | undefined;
-
-    if (validCounterpartyId) {
-      const cpRes = await pool.query(`
-        SELECT c."priceTypeId", pt.slug as "priceTypeSlug", COALESCE(pt."isVat", FALSE) as "priceTypeIsVat"
-        FROM "Counterparty" c
-        LEFT JOIN "PriceType" pt ON c."priceTypeId" = pt.id
-        WHERE c.id = $1
-      `, [validCounterpartyId]);
-      if (cpRes.rows.length > 0) {
-        priceTypeId = cpRes.rows[0].priceTypeId || null;
-        priceTypeSlug = cpRes.rows[0].priceTypeSlug || null;
-        priceTypeIsVat = Boolean(cpRes.rows[0].priceTypeIsVat);
-      }
-
-      const activeDiscounts = await ClientPriceDocumentService.getActiveDiscounts(validCounterpartyId);
-      if (activeDiscounts.length > 0) {
-        discountMap = {};
-        for (const d of activeDiscounts) {
-          const pid = String(d.productId || '');
-          if (pid) {
-            const entry: ActiveClientDiscount = {
-              discountPercent: d.discountPercent,
-              roundingMethod: d.roundingMethod,
-              roundingValue: d.roundingValue
-            };
-            discountMap[pid] = entry;
-            discountMap[pid.toLowerCase()] = entry;
+    await runWithSystemContext(async () => {
+      if (userId) {
+        const userResult = await pool.query('SELECT * FROM "User" WHERE id = $1', [userId]);
+        if (userResult.rows.length > 0) {
+          user = userResult.rows[0];
+          if (!tenantId && userResult.rows[0].tenantId) {
+            tenantId = String(userResult.rows[0].tenantId);
           }
         }
       }
-    }
-
-    const result = validCounterpartyId
-      ? await pool.query(
-          `SELECT p.* FROM "Product" p
-           WHERE p."updatedAt" > $1
-              OR EXISTS (
-                  SELECT 1
-                  FROM "ClientPriceDocument" cpd
-                  JOIN "ClientPriceDocumentItem" cpdi ON cpdi."documentId" = cpd.id
-                  WHERE cpd."counterpartyId" = $2
-                    AND cpd."updatedAt" > $1
-                    AND cpdi."productId" = p.id
-              )
-           ORDER BY p."updatedAt" ASC`,
-          [lastSyncDate, validCounterpartyId]
-        )
-      : await pool.query(
-          'SELECT * FROM "Product" WHERE "updatedAt" > $1 ORDER BY "updatedAt" ASC',
-          [lastSyncDate]
+      if (!tenantId) {
+        const defRes = await pool.query(
+          `SELECT id FROM "Tenant" ORDER BY "isDefault" DESC, "createdAt" ASC LIMIT 1`
         );
-
-    const transformOptions = validCounterpartyId
-      ? {
-          priceTypeId,
-          priceTypeSlug,
-          priceTypeIsVat,
-          ...(discountMap ? { discounts: discountMap } : {})
-        }
-      : undefined;
-
-    const products = result.rows.map(p => {
-      const transformed = transformProductForUser(p as Product, user, transformOptions);
-      if (isAdmin) {
-        return { ...transformed, prices: p.prices };
+        tenantId = defRes.rows[0]?.id || null;
       }
-      return transformed;
     });
+
+    const products = await runWithTenantContext(
+      { tenantId, bypassRls: false, userId: userId ? String(userId) : null, role: decodedRole },
+      async () => {
+        // Resolve counterparty price type & active client discounts (for mobile/desktop app sync)
+        const rawCounterpartyId =
+          (typeof queryCounterpartyId === 'string' && queryCounterpartyId.trim())
+            ? queryCounterpartyId.trim()
+            : (user?.counterpartyId ? String(user.counterpartyId).trim() : null);
+        const validCounterpartyId = rawCounterpartyId && UUID_REGEX.test(rawCounterpartyId) ? rawCounterpartyId : null;
+
+        let priceTypeId: string | null = null;
+        let priceTypeSlug: string | null = null;
+        let priceTypeIsVat = false;
+        let discountMap: Record<string, ActiveClientDiscount> | undefined;
+
+        if (validCounterpartyId) {
+          const cpRes = await pool.query(`
+            SELECT c."priceTypeId", pt.slug as "priceTypeSlug", COALESCE(pt."isVat", FALSE) as "priceTypeIsVat"
+            FROM "Counterparty" c
+            LEFT JOIN "PriceType" pt ON c."priceTypeId" = pt.id
+            WHERE c.id = $1
+          `, [validCounterpartyId]);
+          if (cpRes.rows.length > 0) {
+            priceTypeId = cpRes.rows[0].priceTypeId || null;
+            priceTypeSlug = cpRes.rows[0].priceTypeSlug || null;
+            priceTypeIsVat = Boolean(cpRes.rows[0].priceTypeIsVat);
+          }
+
+          const activeDiscounts = await ClientPriceDocumentService.getActiveDiscounts(validCounterpartyId);
+          if (activeDiscounts.length > 0) {
+            discountMap = {};
+            for (const d of activeDiscounts) {
+              const pid = String(d.productId || '');
+              if (pid) {
+                const entry: ActiveClientDiscount = {
+                  discountPercent: d.discountPercent,
+                  roundingMethod: d.roundingMethod,
+                  roundingValue: d.roundingValue
+                };
+                discountMap[pid] = entry;
+                discountMap[pid.toLowerCase()] = entry;
+              }
+            }
+          }
+        }
+
+        const result = validCounterpartyId
+          ? await pool.query(
+              `SELECT p.* FROM "Product" p
+               WHERE p."updatedAt" > $1
+                  OR EXISTS (
+                      SELECT 1
+                      FROM "ClientPriceDocument" cpd
+                      JOIN "ClientPriceDocumentItem" cpdi ON cpdi."documentId" = cpd.id
+                      WHERE cpd."counterpartyId" = $2
+                        AND cpd."updatedAt" > $1
+                        AND cpdi."productId" = p.id
+                  )
+               ORDER BY p."updatedAt" ASC`,
+              [lastSyncDate, validCounterpartyId]
+            )
+          : await pool.query(
+              'SELECT * FROM "Product" WHERE "updatedAt" > $1 ORDER BY "updatedAt" ASC',
+              [lastSyncDate]
+            );
+
+        const transformOptions = validCounterpartyId
+          ? {
+              priceTypeId,
+              priceTypeSlug,
+              priceTypeIsVat,
+              ...(discountMap ? { discounts: discountMap } : {})
+            }
+          : undefined;
+
+        return result.rows.map(p => {
+          const transformed = transformProductForUser(p as Product, user, transformOptions);
+          if (isAdmin) {
+            return { ...transformed, prices: p.prices };
+          }
+          return transformed;
+        });
+      }
+    );
 
     res.json(products);
   } catch (error) {

@@ -4,8 +4,13 @@ import { RealizationService } from './realizationService.js';
 import { BuyerReturnService } from './buyerReturnService.js';
 import { PriceDocumentService } from './priceDocumentService.js';
 import { EventEmitter } from 'events';
+import { getDocumentLockId } from '../middleware/lockMiddleware.js';
+import { getCurrentTenantId, runWithTenantContext } from '../context/tenantContext.js';
 
 export const repostingEvents = new EventEmitter();
+
+export const getRepostEventChannel = (tenantId?: string | null): string =>
+    tenantId ? `message:${tenantId}` : 'message';
 
 interface RepostOptions {
     startDate?: string;
@@ -15,30 +20,44 @@ interface RepostOptions {
 }
 
 export class DocumentRepostingService {
-    static async run(userId?: string, options?: RepostOptions) {
+    static async run(userId?: string, options?: RepostOptions, explicitTenantId?: string | null) {
+        const tenantId = explicitTenantId ?? getCurrentTenantId();
+        const lockId = getDocumentLockId(tenantId);
+
+        const execute = async () => {
         let client = null;
         try {
             client = await pool.connect();
-            
-            // 1. Acquire System Lock (Autocommit mode)
-            const lockCheck = await client.query('SELECT "isLocked" FROM "DocumentLock" WHERE id = $1', ['document_operations']);
+
+            // 1. Ensure per-tenant lock row exists and acquire lock (Autocommit mode)
+            await client.query(
+                `INSERT INTO "DocumentLock" ("id", "isLocked")
+                 VALUES ($1, false)
+                 ON CONFLICT ("id") DO NOTHING`,
+                [lockId]
+            );
+
+            const lockCheck = await client.query('SELECT "isLocked" FROM "DocumentLock" WHERE id = $1', [lockId]);
             if (lockCheck.rows.length > 0 && lockCheck.rows[0].isLocked) {
                 throw new Error('System is already locked. Reposting might already be in progress.');
             }
 
-            // Lock it
-            await client.query(`UPDATE "DocumentLock" SET "isLocked" = true, "lockedBy" = $1, "lockedAt" = NOW(), reason = 'Bulk document reposting' WHERE id = 'document_operations'`, [userId]);
+            // Lock it for this tenant only
+            await client.query(
+                `UPDATE "DocumentLock" SET "isLocked" = true, "lockedBy" = $1, "lockedAt" = NOW(), reason = 'Bulk document reposting' WHERE id = $2`,
+                [userId, lockId]
+            );
             
-            // 2. Start Global Transaction
+            // 2. Start Global Transaction (scoped to tenant via RLS)
             await client.query('BEGIN');
 
             const action = options?.action || 'REPOST';
             
-            this.emitLog(`Starting Document Reposting process. Action: ${action} ...`);
-            if (options?.startDate) this.emitLog(`Filter: From date ${options.startDate}`);
-            if (options?.endDate) this.emitLog(`Filter: To date ${options.endDate}`);
-            if (options?.types && options.types.length > 0) this.emitLog(`Filter: Types [${options.types.join(', ')}]`);
-            this.emitLog('System locked for maintenance. Global transaction started.');
+            this.emitLog(`Starting Document Reposting process. Action: ${action} ...`, tenantId);
+            if (options?.startDate) this.emitLog(`Filter: From date ${options.startDate}`, tenantId);
+            if (options?.endDate) this.emitLog(`Filter: To date ${options.endDate}`, tenantId);
+            if (options?.types && options.types.length > 0) this.emitLog(`Filter: Types [${options.types.join(', ')}]`, tenantId);
+            this.emitLog('System locked for maintenance. Global transaction started.', tenantId);
 
             let dateQuery = '';
             let paramsPosted: any[] = [];
@@ -104,50 +123,50 @@ export class DocumentRepostingService {
             };
 
             if (action === 'REPOST' || action === 'UNPOST') {
-                this.emitLog(`Phase 1: Розпроведення ${realizations.rowCount} Реалізацій...`);
+                this.emitLog(`Phase 1: Розпроведення ${realizations.rowCount} Реалізацій...`, tenantId);
                 for (const row of realizations.rows) {
                     try {
                         await RealizationService.unpost(row.id, client);
-                        this.emitLog(`Розпроведено: ${formatDoc('REALIZATION', row)}`);
+                        this.emitLog(`Розпроведено: ${formatDoc('REALIZATION', row)}`, tenantId);
                     } catch (err: any) {
                         const msg = `Помилка розпроведення ${formatDoc('REALIZATION', row)}: ${err.message}`;
-                        this.emitLog(msg);
+                        this.emitLog(msg, tenantId);
                         throw new Error(msg);
                     }
                 }
 
-                this.emitLog(`Phase 1: Розпроведення ${buyerReturns.rowCount} Повернень покупця...`);
+                this.emitLog(`Phase 1: Розпроведення ${buyerReturns.rowCount} Повернень покупця...`, tenantId);
                 for (const row of buyerReturns.rows) {
                     try {
                         await BuyerReturnService.unpost(row.id, client);
-                        this.emitLog(`Розпроведено: ${formatDoc('BUYER_RETURN', row)}`);
+                        this.emitLog(`Розпроведено: ${formatDoc('BUYER_RETURN', row)}`, tenantId);
                     } catch (err: any) {
                         const msg = `Помилка розпроведення ${formatDoc('BUYER_RETURN', row)}: ${err.message}`;
-                        this.emitLog(msg);
+                        this.emitLog(msg, tenantId);
                         throw new Error(msg);
                     }
                 }
 
-                this.emitLog(`Phase 1: Розпроведення ${goodsReceipts.rowCount} Прибуткових накладних...`);
+                this.emitLog(`Phase 1: Розпроведення ${goodsReceipts.rowCount} Прибуткових накладних...`, tenantId);
                 for (const row of goodsReceipts.rows) {
                     try {
                         await GoodsReceiptService.unpost(row.id, client);
-                        this.emitLog(`Розпроведено: ${formatDoc('GOODS_RECEIPT', row)}`);
+                        this.emitLog(`Розпроведено: ${formatDoc('GOODS_RECEIPT', row)}`, tenantId);
                     } catch (err: any) {
                         const msg = `Помилка розпроведення ${formatDoc('GOODS_RECEIPT', row)}: ${err.message}`;
-                        this.emitLog(msg);
+                        this.emitLog(msg, tenantId);
                         throw new Error(msg);
                     }
                 }
 
-                this.emitLog(`Phase 1: Розпроведення ${priceDocs.rowCount} Встановлень цін...`);
+                this.emitLog(`Phase 1: Розпроведення ${priceDocs.rowCount} Встановлень цін...`, tenantId);
                 for (const row of priceDocs.rows) {
                     try {
                         await PriceDocumentService.unpost(row.id, client);
-                        this.emitLog(`Розпроведено: ${formatDoc('PRICE_DOCUMENT', row)}`);
+                        this.emitLog(`Розпроведено: ${formatDoc('PRICE_DOCUMENT', row)}`, tenantId);
                     } catch (err: any) {
                         const msg = `Помилка розпроведення ${formatDoc('PRICE_DOCUMENT', row)}: ${err.message}`;
-                        this.emitLog(msg);
+                        this.emitLog(msg, tenantId);
                         throw new Error(msg);
                     }
                 }
@@ -182,22 +201,22 @@ export class DocumentRepostingService {
                 return new Date(a.created_at).getTime() - new Date(b.created_at).getTime();
             });
 
-            this.emitLog(`Phase 2: Reposting ${toPost.length} documents chronologically...`);
+            this.emitLog(`Phase 2: Reposting ${toPost.length} documents chronologically...`, tenantId);
 
             for (const doc of toPost) {
                 try {
                     if (doc.type === 'GOODS_RECEIPT') {
                         await GoodsReceiptService.post(doc.id, client);
-                        this.emitLog(`Проведено: ${formatDoc('GOODS_RECEIPT', doc)}`);
+                        this.emitLog(`Проведено: ${formatDoc('GOODS_RECEIPT', doc)}`, tenantId);
                     } else if (doc.type === 'PRICE_DOCUMENT') {
                         await PriceDocumentService.apply(doc.id, client);
-                        this.emitLog(`Застосовано: ${formatDoc('PRICE_DOCUMENT', doc)}`);
+                        this.emitLog(`Застосовано: ${formatDoc('PRICE_DOCUMENT', doc)}`, tenantId);
                     } else if (doc.type === 'BUYER_RETURN') {
                         await BuyerReturnService.post(doc.id, client);
-                        this.emitLog(`Проведено: ${formatDoc('BUYER_RETURN', doc)}`);
+                        this.emitLog(`Проведено: ${formatDoc('BUYER_RETURN', doc)}`, tenantId);
                     } else if (doc.type === 'REALIZATION') {
                         await RealizationService.post(doc.id, client);
-                        this.emitLog(`Проведено: ${formatDoc('REALIZATION', doc)}`);
+                        this.emitLog(`Проведено: ${formatDoc('REALIZATION', doc)}`, tenantId);
                     }
                 } catch (postErr: any) {
                     let errorMessage = postErr.message;
@@ -210,33 +229,42 @@ export class DocumentRepostingService {
                     
                     const fullDocStr = formatDoc(doc.type, doc);
 
-                    this.emitLog(`Помилка проведення [${fullDocStr}]: ${errorMessage}`);
+                    this.emitLog(`Помилка проведення [${fullDocStr}]: ${errorMessage}`, tenantId);
                     throw new Error(`Помилка в документі [${fullDocStr}]: ${errorMessage}`);
                 }
             }
             }
 
             await client.query('COMMIT');
-            this.emitLog('Document Reposting process completed successfully.');
+            this.emitLog('Document Reposting process completed successfully.', tenantId);
         } catch (error: any) {
             if (client) await client.query('ROLLBACK');
-            this.emitLog(`Reposting error: ${error.message}`);
+            this.emitLog(`Reposting error: ${error.message}`, tenantId);
             throw error;
         } finally {
             if (client) {
                 try {
-                    await client.query(`UPDATE "DocumentLock" SET "isLocked" = false, "lockedBy" = NULL, "lockedAt" = NULL, reason = NULL WHERE id = 'document_operations'`);
-                    this.emitLog('System unlocked.');
+                    await client.query(
+                        `UPDATE "DocumentLock" SET "isLocked" = false, "lockedBy" = NULL, "lockedAt" = NULL, reason = NULL WHERE id = $1`,
+                        [lockId]
+                    );
+                    this.emitLog('System unlocked.', tenantId);
                 } catch (e) {
                     console.error("Failed to release document_operations lock", e);
                 }
                 client.release();
             }
         }
+        };
+
+        if (tenantId) {
+            return runWithTenantContext({ tenantId, bypassRls: false, userId: userId ?? null }, execute);
+        }
+        return execute();
     }
 
-    private static emitLog(message: string) {
-        console.log(`[RepostService] ${message}`);
-        repostingEvents.emit('message', { data: message }); // SSE standard
+    private static emitLog(message: string, tenantId?: string | null) {
+        console.log(`[RepostService${tenantId ? `:${tenantId.slice(0, 8)}` : ''}] ${message}`);
+        repostingEvents.emit(getRepostEventChannel(tenantId), { data: message });
     }
 }

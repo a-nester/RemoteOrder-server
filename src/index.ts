@@ -2,8 +2,9 @@ import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import fs from 'fs';
-import pool, { connectDB, disconnectDB } from './db.js';
+import pool, { connectDB, disconnectDB, rawPool } from './db.js';
 import { lockMiddleware } from './middleware/lockMiddleware.js';
+import { runWithSystemContext, runWithTenantContext } from './context/tenantContext.js';
 import syncRoutes from './routes/sync.js';
 import adminRoutes from './routes/admin.js';
 import priceTypeRoutes from './routes/priceTypes.js';
@@ -57,9 +58,11 @@ app.get('/uploads/:filename', async (req, res, next) => {
     }
 
     // 2. If missing on local disk (e.g. after container redeploy), restore from PostgreSQL ProductImage table
-    const dbRes = await pool.query(
-      `SELECT "mimeType", "fileData" FROM "ProductImage" WHERE "filename" = $1`,
-      [safeFilename]
+    const dbRes = await runWithSystemContext(() =>
+      pool.query(
+        `SELECT "mimeType", "fileData" FROM "ProductImage" WHERE "filename" = $1`,
+        [safeFilename]
+      )
     );
 
     if (dbRes.rows.length > 0) {
@@ -188,68 +191,93 @@ import { runMigration as addBackupSettingsTableMigration } from './migrations/13
 import { runMigration as addOfficialVatAndTtnFieldsMigration } from './migrations/131_add_official_vat_and_ttn_fields.js';
 import { runMigration as addOfficialNamesAndSubdivisionMigration } from './migrations/132_add_official_names_and_subdivision.js';
 import { runMigration as addVatPriceTypeAndModeMigration } from './migrations/133_add_vat_price_type_and_mode.js';
+import { runMigration as addMultitenancyAndRlsMigration } from './migrations/134_add_multitenancy_and_rls.js';
+
+const resolveExistingDefaultTenantId = async (): Promise<string | null> => {
+  try {
+    const existsRes = await rawPool.query(
+      `SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'Tenant' LIMIT 1`
+    );
+    if (existsRes.rows.length === 0) return null;
+    const tRes = await rawPool.query(
+      `SELECT id FROM "Tenant" ORDER BY "isDefault" DESC, "createdAt" ASC LIMIT 1`
+    );
+    return tRes.rows[0]?.id || null;
+  } catch {
+    return null;
+  }
+};
 
 const start = async () => {
   try {
     await connectDB();
     console.log('Starting RemoteOrder Server v5...');
 
-    // Run migrations
-    await addCommentMigration();
-    await addDocNumberMigration();
-    await addUserCounterpartyMigration();
-    await alterQuantityDecimalsMigration();
-    await addCounterpartySubgroupsMigration();
-    await createCollectionScheduleMigration();
-    await collectionScheduleCyclicalMigration();
-    await addBuyerReturnsMigration();
-    await fixBuyerReturnCreatedByMigration();
-    await createSupplierReturnsMigration();
-    await createDocumentLockMigration();
-    await backfillBuyerReturnBatchMigration();
-    await addWarehouseToDocumentsMigration();
-    await backfillWarehouseMigration();
-    await addUserPermissionsMigration();
-    await addSortOrderMigration();
-    await addInBoxToProductMigration();
-    await addPriceListFieldsMigration();
-    await addWeightToProductMigration();
-    await addCategoriesToOrganizationMigration();
-    await addVisibleWarehousesMigration();
-    await addVatCostCoefficientMigration();
-    await recalculateProfitWithVatCoefficientMigration();
-    await addTerritoriesMigration();
-    await addUserIdToCollectionScheduleMigration();
-    await addVisiblePriceTypesMigration();
-    await fixCollectionSchedulePerUserMigration();
-    await repairCorruptedOrdersMigration();
-    await addUserSessionsMigration();
-    await addDatabaseBackupTableMigration();
-    await addProductImageTableMigration();
-    await addRequisitesToOrganizationMigration();
-    await addIsDefaultToOrganizationMigration();
-    await addAuditLogTableMigration();
-    await createInventoryCountTablesMigration();
-    await createStockTransferTablesMigration();
-    await createClientPriceTablesMigration();
-    await addClientPriceRoundingMethodMigration();
-    await addClientPriceRoundingValueMigration();
-    await addInventoryCountToProductBatchMigration();
-    await createRouteSheetTablesMigration();
-    await addBackupSettingsTableMigration();
-    await addOfficialVatAndTtnFieldsMigration();
-    await addOfficialNamesAndSubdivisionMigration();
-    await addVatPriceTypeAndModeMigration();
+    // Resolve default tenantId (if Tenant table already exists) so legacy idempotent migrations run cleanly under RLS
+    const existingDefaultTenantId = await resolveExistingDefaultTenantId();
 
+    await runWithTenantContext(
+      { tenantId: existingDefaultTenantId, bypassRls: true },
+      async () => {
+        await addCommentMigration();
+        await addDocNumberMigration();
+        await addUserCounterpartyMigration();
+        await alterQuantityDecimalsMigration();
+        await addCounterpartySubgroupsMigration();
+        await createCollectionScheduleMigration();
+        await collectionScheduleCyclicalMigration();
+        await addBuyerReturnsMigration();
+        await fixBuyerReturnCreatedByMigration();
+        await createSupplierReturnsMigration();
+        await createDocumentLockMigration();
+        await backfillBuyerReturnBatchMigration();
+        await addWarehouseToDocumentsMigration();
+        await backfillWarehouseMigration();
+        await addUserPermissionsMigration();
+        await addSortOrderMigration();
+        await addInBoxToProductMigration();
+        await addPriceListFieldsMigration();
+        await addWeightToProductMigration();
+        await addCategoriesToOrganizationMigration();
+        await addVisibleWarehousesMigration();
+        await addVatCostCoefficientMigration();
+        await recalculateProfitWithVatCoefficientMigration();
+        await addTerritoriesMigration();
+        await addUserIdToCollectionScheduleMigration();
+        await addVisiblePriceTypesMigration();
+        await fixCollectionSchedulePerUserMigration();
+        await repairCorruptedOrdersMigration();
+        await addUserSessionsMigration();
+        await addDatabaseBackupTableMigration();
+        await addProductImageTableMigration();
+        await addRequisitesToOrganizationMigration();
+        await addIsDefaultToOrganizationMigration();
+        await addAuditLogTableMigration();
+        await createInventoryCountTablesMigration();
+        await createStockTransferTablesMigration();
+        await createClientPriceTablesMigration();
+        await addClientPriceRoundingMethodMigration();
+        await addClientPriceRoundingValueMigration();
+        await addInventoryCountToProductBatchMigration();
+        await createRouteSheetTablesMigration();
+        await addBackupSettingsTableMigration();
+        await addOfficialVatAndTtnFieldsMigration();
+        await addOfficialNamesAndSubdivisionMigration();
+        await addVatPriceTypeAndModeMigration();
+        await addMultitenancyAndRlsMigration();
+      }
+    );
 
     app.listen(Number(PORT), '0.0.0.0', () => {
       console.log(`🚀 Server is running on port ${PORT}`);
 
-      // Schedule automated daily backup (every 24 hours)
+      // Schedule automated daily full system backup (every 24 hours)
       const DAILY_MS = 24 * 60 * 60 * 1000;
       setInterval(() => {
         console.log('⏰ Running scheduled daily database backup...');
-        BackupService.createBackup().catch(err => console.error('Daily backup error:', err));
+        runWithSystemContext(() => BackupService.createBackup(null)).catch(err =>
+          console.error('Daily backup error:', err)
+        );
       }, DAILY_MS);
     });
   } catch (error) {
