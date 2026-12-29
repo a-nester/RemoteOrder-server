@@ -30,6 +30,7 @@ import clientPriceDocumentRoutes from './routes/clientPriceDocumentRoutes.js';
 import backupRoutes from './routes/backupRoutes.js';
 import routeSheetRoutes from './routes/routeSheet.js';
 import superAdminRoutes from './routes/superAdmin.js';
+import billingRoutes from './routes/billing.js';
 
 import { BackupService } from './services/backupService.js';
 import { SuperAdminService } from './services/superAdminService.js';
@@ -46,6 +47,7 @@ const PORT = process.env.PORT || 3000;
 
 app.use(cors());
 app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
 // Dynamic Image Serving & Auto-Recovery Handler for /uploads
 app.get('/uploads/:filename', async (req, res, next) => {
   try {
@@ -122,6 +124,7 @@ app.use('/api/inventory-count', inventoryCountRoutes);
 app.use('/api/stock-transfers', stockTransferRoutes);
 app.use('/api/route-sheets', routeSheetRoutes);
 app.use('/api/super-admin', superAdminRoutes);
+app.use('/api/billing', billingRoutes);
 
 // Health check
 app.get('/health', (req, res) => {

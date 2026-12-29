@@ -1,6 +1,7 @@
 import { Router, Response } from 'express';
 import { userAuth, requireSuperAdmin, AuthRequest } from '../middleware/auth.js';
 import { SuperAdminService } from '../services/superAdminService.js';
+import { BillingService } from '../services/billingService.js';
 
 const router = Router();
 
@@ -127,6 +128,19 @@ router.post('/tenants/:id/users/:userId/reset-password', async (req: AuthRequest
     } catch (error: any) {
         console.error('SuperAdmin reset password error:', error);
         res.status(400).json({ error: error.message || 'Не вдалося скинути пароль' });
+    }
+});
+
+// POST /api/super-admin/payments/:paymentId/confirm (confirm pending FOP/TOV invoice & activate subscription)
+router.post('/payments/:paymentId/confirm', async (req: AuthRequest, res: Response) => {
+    try {
+        const result = await BillingService.activatePaymentAndExtendSubscription({
+            paymentId: String(req.params.paymentId),
+        });
+        res.json({ success: true, ...result });
+    } catch (error: any) {
+        console.error('SuperAdmin confirm payment error:', error);
+        res.status(400).json({ error: error.message || 'Не вдалося підтвердити оплату' });
     }
 });
 
