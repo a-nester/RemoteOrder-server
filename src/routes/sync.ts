@@ -1,17 +1,33 @@
 import { Router, Request, Response } from 'express';
 import pool from '../db.js';
-import { InventoryService } from '../services/inventoryService.js';
+import { userAuth, AuthRequest } from '../middleware/auth.js';
+import { getJwtSecret } from '../utils/jwtSecret.js';
 import jwt from 'jsonwebtoken';
 
 const router = Router();
 
+const isElevatedRole = (role?: string): boolean => {
+  const r = String(role || '').toLowerCase();
+  return r === 'admin' || r === 'super_admin';
+};
+
+const resolveAuthorizedUserId = (req: AuthRequest, requestedUserId?: unknown): string | null => {
+  const authUserId = req.user?.id !== undefined && req.user?.id !== null ? String(req.user.id) : null;
+  if (!authUserId) return null;
+  if (isElevatedRole(req.user?.role) && requestedUserId !== undefined && requestedUserId !== null && String(requestedUserId).trim() !== '') {
+    return String(requestedUserId).trim();
+  }
+  return authUserId;
+};
+
 // 📱 Endpoint для отримання всіх даних (pull from server)
-router.post('/sync/pull', async (req: Request, res: Response) => {
+router.post('/sync/pull', userAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const { userId, lastSync } = req.body;
+    const { userId: requestedUserId, lastSync } = req.body || {};
+    const userId = resolveAuthorizedUserId(req, requestedUserId);
 
     if (!userId) {
-      return res.status(400).json({ error: 'userId is required' });
+      return res.status(401).json({ error: 'Unauthorized' });
     }
 
     const lastSyncDate = lastSync ? new Date(lastSync) : new Date(0);
@@ -41,31 +57,39 @@ const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 router.get('/products', async (req: Request, res: Response) => {
   try {
     const { lastSync, counterpartyId: queryCounterpartyId } = req.query;
-    let { userId } = req.query; // Assuming userId passed for now, or extract from token
+    let { userId } = req.query;
     const lastSyncDate = lastSync ? new Date(String(lastSync)) : new Date(0);
     const adminSecret = req.headers['x-admin-secret'] as string;
     const authHeader = req.headers.authorization;
 
-    let isAdmin = adminSecret === process.env.ADMIN_SECRET;
+    const hasValidAdminSecret = Boolean(process.env.ADMIN_SECRET && adminSecret === process.env.ADMIN_SECRET);
+    let isAdmin = hasValidAdminSecret;
+    let authenticated = hasValidAdminSecret;
+    let decodedRole: string | null = hasValidAdminSecret ? 'admin' : null;
 
-    if (!isAdmin && authHeader && authHeader.startsWith('Bearer ')) {
+    if (!authenticated && authHeader && authHeader.startsWith('Bearer ')) {
       const token = authHeader.split(' ')[1];
       if (token) {
         try {
-          const secret = process.env.JWT_SECRET || 'your-secret-key';
-          const decoded = jwt.verify(token, secret) as any;
-          // If they have a valid JWT, they are a logged in web panel user (Admin, Manager, or generic web user). 
-          // They should see all prices to allow selecting price profiles in forms.
-          isAdmin = true; 
-          
-          if (!userId && decoded.id) {
-             // Fallback to token's userId if not provided in query
-             userId = decoded.id; 
+          const decoded = jwt.verify(token, getJwtSecret()) as any;
+          authenticated = true;
+          decodedRole = String(decoded.role || '').toLowerCase();
+          // Admin / manager web & desktop clients see all price profiles for forms
+          isAdmin = decodedRole === 'admin' || decodedRole === 'manager' || decodedRole === 'super_admin';
+
+          if (decoded.id) {
+            if (!isElevatedRole(decodedRole) || !userId) {
+              userId = String(decoded.id);
+            }
           }
         } catch (e) {
-          // Invalid token, treat as public/mobile app sync fetching
+          return res.status(401).json({ error: 'Invalid token' });
         }
       }
+    }
+
+    if (!authenticated) {
+      return res.status(401).json({ error: 'Authentication required' });
     }
 
     // Fetch user if userId is provided (Simulated Auth or decoded from token)
@@ -151,7 +175,6 @@ router.get('/products', async (req: Request, res: Response) => {
       : undefined;
 
     const products = result.rows.map(p => {
-      if (p.name.includes('RT12') || p.name.includes('Золота')) console.log('[GET /products] DB prices for:', p.name, p.prices); // Debug
       const transformed = transformProductForUser(p as Product, user, transformOptions);
       if (isAdmin) {
         return { ...transformed, prices: p.prices };
@@ -167,12 +190,13 @@ router.get('/products', async (req: Request, res: Response) => {
 });
 
 // 📱 Endpoint для надсилання змін (push to server)
-router.post('/sync/push', async (req: Request, res: Response) => {
+router.post('/sync/push', userAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const { userId, changes } = req.body;
+    const { userId: requestedUserId, changes } = req.body || {};
+    const userId = resolveAuthorizedUserId(req, requestedUserId);
 
     if (!userId || !Array.isArray(changes)) {
-      return res.status(400).json({ error: 'userId and changes array are required' });
+      return res.status(400).json({ error: 'Authenticated user and changes array are required' });
     }
 
     const results = [];
@@ -275,8 +299,7 @@ router.post('/sync/push', async (req: Request, res: Response) => {
 
         } else if (operation === 'DELETE') {
           // Hard Delete - Admin Only
-          const userCheck = await pool.query('SELECT role FROM "User" WHERE id = $1', [userId]);
-          if (userCheck.rows[0]?.role !== 'admin') {
+          if (!isElevatedRole(req.user?.role)) {
             throw new Error("Access denied: Only admins can perform hard delete");
           }
           result = await pool.query('DELETE FROM "Order" WHERE id = $1 RETURNING *', [id]);
@@ -315,13 +338,14 @@ router.post('/sync/push', async (req: Request, res: Response) => {
 });
 
 // 🔄 Full sync endpoint (atomic operation)
-router.post('/sync/full', async (req: Request, res: Response) => {
+router.post('/sync/full', userAuth, async (req: AuthRequest, res: Response) => {
   const client = await pool.connect();
   try {
-    const { userId, lastSync, changes } = req.body;
+    const { userId: requestedUserId, lastSync, changes } = req.body || {};
+    const userId = resolveAuthorizedUserId(req, requestedUserId);
 
     if (!userId) {
-      return res.status(400).json({ error: 'userId is required' });
+      return res.status(401).json({ error: 'Unauthorized' });
     }
 
     await client.query('BEGIN');
@@ -402,13 +426,16 @@ router.post('/sync/full', async (req: Request, res: Response) => {
 });
 
 // 📊 Get sync status
-router.get('/sync/status/:userId', async (req: Request, res: Response) => {
+router.get('/sync/status/:userId', userAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const { userId } = req.params;
+    const userId = resolveAuthorizedUserId(req, req.params.userId);
+    if (!userId) {
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
 
     const result = await pool.query(
       `SELECT * FROM "SyncLog" WHERE "userId" = $1 ORDER BY "createdAt" DESC LIMIT 10`,
-      [String(userId)]
+      [userId]
     );
 
     res.json({

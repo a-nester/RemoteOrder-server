@@ -268,7 +268,7 @@ router.get('/:id', userAuth, async (req, res) => {
             LEFT JOIN LATERAL (
                 SELECT name, requisites, "fullDetails"
                 FROM "Organization"
-                WHERE "salesTypes" ? 'з ПДВ' OR LOWER(name) LIKE '%смакосир%'
+                WHERE "salesTypes" ? 'з ПДВ'
                 ORDER BY "createdAt" ASC
                 LIMIT 1
             ) vat_o ON TRUE

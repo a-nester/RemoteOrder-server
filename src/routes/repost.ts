@@ -1,11 +1,11 @@
 import { Router, Request, Response } from 'express';
-import { userAuth, AuthRequest } from '../middleware/auth.js';
+import { userAuth, requireAdmin, AuthRequest } from '../middleware/auth.js';
 import { DocumentRepostingService, repostingEvents } from '../services/documentRepostingService.js';
 
 const router = Router();
 
-// Start Reposting Process
-router.post('/', userAuth, (req: Request, res: Response) => {
+// Start Reposting Process (Admin only)
+router.post('/', userAuth, requireAdmin, (req: Request, res: Response) => {
     const userId = (req as AuthRequest).user?.id;
     const { startDate, endDate, types, action } = req.body;
     
@@ -21,8 +21,8 @@ router.post('/', userAuth, (req: Request, res: Response) => {
     res.json({ message: 'Reposting process started. Connect to SSE for logs.' });
 });
 
-// SSE endpoint for live logs
-router.get('/logs', userAuth, (req: Request, res: Response) => {
+// SSE endpoint for live logs (Admin only)
+router.get('/logs', userAuth, requireAdmin, (req: Request, res: Response) => {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');

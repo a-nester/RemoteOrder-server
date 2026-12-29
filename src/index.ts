@@ -169,7 +169,6 @@ import { runMigration as recalculateProfitWithVatCoefficientMigration } from './
 import { runMigration as addTerritoriesMigration } from './migrations/111_add_territories.js';
 import { runMigration as addUserIdToCollectionScheduleMigration } from './migrations/112_add_user_id_to_collection_schedule.js';
 import { runMigration as addVisiblePriceTypesMigration } from './migrations/113_add_visible_price_types.js';
-import { runMigration as addTernopilManagerMigration } from './migrations/114_add_ternopil_manager.js';
 import { runMigration as fixCollectionSchedulePerUserMigration } from './migrations/115_fix_collection_schedule_per_user.js';
 import { runMigration as repairCorruptedOrdersMigration } from './migrations/116_repair_corrupted_orders.js';
 import { runMigration as addUserSessionsMigration } from './migrations/116_add_user_sessions.js';
@@ -222,7 +221,6 @@ const start = async () => {
     await addTerritoriesMigration();
     await addUserIdToCollectionScheduleMigration();
     await addVisiblePriceTypesMigration();
-    await addTernopilManagerMigration();
     await fixCollectionSchedulePerUserMigration();
     await repairCorruptedOrdersMigration();
     await addUserSessionsMigration();

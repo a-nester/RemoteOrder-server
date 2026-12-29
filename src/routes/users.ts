@@ -40,8 +40,8 @@ router.put('/me/preferences', userAuth, async (req: AuthRequest, res: Response) 
     }
 });
 
-// Apply admin check for the rest of the generic user routes
-router.use(adminAuth);
+// Apply strict admin check for user management routes
+router.use(adminAuth, requireAdmin);
 
 // GET all users
 router.get('/', async (req: AuthRequest, res: Response) => {

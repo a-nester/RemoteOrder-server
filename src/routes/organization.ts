@@ -1,6 +1,6 @@
 import express from 'express';
 import pool from '../db.js';
-import { userAuth } from '../middleware/auth.js';
+import { userAuth, requireAdmin } from '../middleware/auth.js';
 
 const router = express.Router();
 
@@ -29,8 +29,8 @@ router.get('/all', userAuth, async (req, res) => {
     }
 });
 
-// Set Organization as Default
-router.put('/set-default/:id', userAuth, async (req, res) => {
+// Set Organization as Default (Admin only)
+router.put('/set-default/:id', userAuth, requireAdmin, async (req, res) => {
     const { id } = req.params;
     try {
         await pool.query('UPDATE "Organization" SET "isDefault" = CASE WHEN id = $1 THEN TRUE ELSE FALSE END', [id]);
@@ -42,8 +42,8 @@ router.put('/set-default/:id', userAuth, async (req, res) => {
     }
 });
 
-// Create Organization
-router.post('/', userAuth, async (req, res) => {
+// Create Organization (Admin only)
+router.post('/', userAuth, requireAdmin, async (req, res) => {
     const { name, fullDetails, salesTypes, categories, vatCostCoefficient, requisites } = req.body;
     try {
         const result = await pool.query(
@@ -64,8 +64,8 @@ router.post('/', userAuth, async (req, res) => {
     }
 });
 
-// Update Organization Details
-router.put('/', userAuth, async (req, res) => {
+// Update Organization Details (Admin only)
+router.put('/', userAuth, requireAdmin, async (req, res) => {
     const { id, name, fullDetails, vatCostCoefficient, requisites } = req.body;
 
     try {
@@ -154,8 +154,8 @@ router.get('/warehouses', userAuth, async (req, res) => {
     }
 });
 
-// Create Warehouse
-router.post('/warehouses', userAuth, async (req, res) => {
+// Create Warehouse (Admin only)
+router.post('/warehouses', userAuth, requireAdmin, async (req, res) => {
     const { name, address, organizationId } = req.body;
     try {
         const result = await pool.query(
@@ -169,8 +169,8 @@ router.post('/warehouses', userAuth, async (req, res) => {
     }
 });
 
-// Update Warehouse
-router.put('/warehouses/:id', userAuth, async (req, res) => {
+// Update Warehouse (Admin only)
+router.put('/warehouses/:id', userAuth, requireAdmin, async (req, res) => {
     const { name, address } = req.body;
     const { id } = req.params;
     try {

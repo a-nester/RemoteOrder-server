@@ -2,10 +2,10 @@ import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import dotenv from 'dotenv';
 import pool from '../db.js';
+import { getJwtSecret } from '../utils/jwtSecret.js';
 
 dotenv.config();
 
-const JWT_SECRET: string = process.env.JWT_SECRET || 'your-secret-key';
 const ADMIN_SECRET = process.env.ADMIN_SECRET; // Legacy support if needed, but we should move away
 
 export interface AuthRequest extends Request {
@@ -24,7 +24,7 @@ export const adminAuth = async (req: AuthRequest, res: Response, next: NextFunct
 
     if (token) {
         try {
-            const decoded = jwt.verify(token, JWT_SECRET) as any;
+            const decoded = jwt.verify(token, getJwtSecret()) as any;
             // Enrich with DB info if needed
             if (decoded && decoded.id) {
                 const dbRes = await pool.query('SELECT role, "warehouseId", "counterpartyId", "visibleWarehouses", "visibleTerritories", "visiblePriceTypes", permissions FROM "User" WHERE id = $1', [decoded.id]);
@@ -42,7 +42,7 @@ export const adminAuth = async (req: AuthRequest, res: Response, next: NextFunct
             decoded.visibleTerritories = decoded.visibleTerritories || [];
             decoded.visiblePriceTypes = decoded.visiblePriceTypes || [];
             decoded.permissions = decoded.permissions || {};
-            if (decoded.role === 'admin' || decoded.role === 'manager') {
+            if (decoded.role === 'admin' || decoded.role === 'manager' || decoded.role === 'super_admin') {
                 req.user = decoded;
                 return next();
             }
@@ -74,7 +74,7 @@ export const userAuth = async (req: AuthRequest, res: Response, next: NextFuncti
     if (!token) return res.status(401).json({ error: 'Token missing or Authorization header required' });
 
     try {
-        const decoded = jwt.verify(token, JWT_SECRET) as any;
+        const decoded = jwt.verify(token, getJwtSecret()) as any;
         if (decoded && decoded.id) {
             const dbRes = await pool.query('SELECT role, "warehouseId", "counterpartyId", "visibleWarehouses", "visibleTerritories", "visiblePriceTypes", permissions FROM "User" WHERE id = $1', [decoded.id]);
             if (dbRes.rowCount && dbRes.rowCount > 0) {
@@ -100,13 +100,24 @@ export const userAuth = async (req: AuthRequest, res: Response, next: NextFuncti
     }
 };
 
+export const requireAdmin = (req: AuthRequest, res: Response, next: NextFunction) => {
+    if (!req.user) {
+        return res.status(401).json({ error: 'Unauthorized' });
+    }
+    const role = String(req.user.role || '').toLowerCase();
+    if (role === 'admin' || role === 'super_admin') {
+        return next();
+    }
+    return res.status(403).json({ error: 'Access denied. Administrator rights required.' });
+};
+
 export const requirePermission = (permissionKey: string) => {
     return (req: AuthRequest, res: Response, next: NextFunction) => {
         if (!req.user) {
             return res.status(401).json({ error: 'Unauthorized' });
         }
         // Admins have full access to all operations
-        if (req.user.role === 'admin') {
+        if (req.user.role === 'admin' || req.user.role === 'super_admin') {
             return next();
         }
         // Check permission flag on user permissions JSON

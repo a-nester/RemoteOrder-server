@@ -1,11 +1,11 @@
 import { Router, Request, Response } from 'express';
-import { adminAuth, AuthRequest } from '../middleware/auth.js';
+import { adminAuth, requireAdmin, AuthRequest } from '../middleware/auth.js';
 import { BackupService } from '../services/backupService.js';
 
 const router = Router();
 
-// Require admin authentication for all backup endpoints
-router.use(adminAuth as any);
+// Require admin role for all backup endpoints (not managers)
+router.use(adminAuth as any, requireAdmin as any);
 
 // GET /api/admin/backups - List backups
 router.get('/', async (req: AuthRequest, res: Response) => {

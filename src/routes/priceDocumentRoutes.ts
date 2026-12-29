@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { adminAuth } from '../middleware/auth.js';
 import {
     createDocument,
     getDocuments,
@@ -12,6 +13,8 @@ import {
 } from '../controllers/priceDocumentController.js';
 
 const router = Router();
+
+router.use(adminAuth);
 
 router.post('/', createDocument);
 router.get('/', getDocuments);

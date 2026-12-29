@@ -3,10 +3,10 @@ import pool from '../db.js';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import dotenv from 'dotenv';
+import { getJwtSecret } from '../utils/jwtSecret.js';
 dotenv.config();
 
 const router = Router();
-const JWT_SECRET: string = process.env.JWT_SECRET || 'your-secret-key'; // Should be in env
 
 // Login Route
 router.post('/login', async (req: Request, res: Response) => {
@@ -100,7 +100,7 @@ router.post('/login', async (req: Request, res: Response) => {
                 role: user.role,
                 warehouseId: user.warehouseId
             },
-            JWT_SECRET,
+            getJwtSecret(),
             { expiresIn: '30d' }
         );
 
@@ -131,20 +131,10 @@ router.get('/verify', async (req: Request, res: Response) => {
         const token = req.headers.authorization?.split(' ')[1];
         if (!token) return res.status(401).json({ valid: false });
 
-        jwt.verify(token, JWT_SECRET);
+        jwt.verify(token, getJwtSecret());
         res.json({ valid: true });
     } catch (e) {
         res.status(401).json({ valid: false });
-    }
-});
-
-router.get('/emergency-reset', async (req: Request, res: Response) => {
-    try {
-        const hashed = await bcrypt.hash('123456', 10);
-        await pool.query('UPDATE "User" SET password = $1 WHERE email = $2', [hashed, 'admin@test.com']);
-        res.json({ message: 'Admin password reset to 123456' });
-    } catch (e: any) {
-        res.status(500).json({ error: e.message });
     }
 });
 
