@@ -78,9 +78,11 @@ async function replaceUniqueWithTenantScoped(
     const sortedTarget = [...oldCols].sort().join(',');
 
     // 1. Drop matching UNIQUE constraints (pg_constraint contype = 'u')
+    // Use string_agg(att.attname::text, ...) instead of array_agg(att.attname) because
+    // node-postgres returns PostgreSQL name[] (OID 1003) as a raw string "{col}" rather than a JS array.
     const constraintsRes = await client.query(
         `SELECT con.conname,
-                array_agg(att.attname ORDER BY att.attname) as cols
+                string_agg(att.attname::text, ',' ORDER BY att.attname::text) as cols
          FROM pg_constraint con
          JOIN pg_class rel ON rel.oid = con.conrelid
          JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
@@ -94,16 +96,17 @@ async function replaceUniqueWithTenantScoped(
     );
 
     for (const row of constraintsRes.rows) {
-        const cols: string[] = Array.isArray(row.cols) ? row.cols : [];
-        if (cols.join(',') === sortedTarget) {
+        const colsStr = String(row.cols || '').trim();
+        if (colsStr === sortedTarget) {
             await client.query(`ALTER TABLE "${tableName}" DROP CONSTRAINT IF EXISTS "${row.conname}"`);
+            console.log(`   ↳ Dropped global UNIQUE constraint "${row.conname}" on "${tableName}"`);
         }
     }
 
     // 2. Drop any standalone unique indexes on exact oldCols (not backing a PK)
     const indexesRes = await client.query(
         `SELECT idx_rel.relname as idxname,
-                array_agg(att.attname ORDER BY att.attname) as cols
+                string_agg(att.attname::text, ',' ORDER BY att.attname::text) as cols
          FROM pg_index idx
          JOIN pg_class tbl ON tbl.oid = idx.indrelid
          JOIN pg_namespace nsp ON nsp.oid = tbl.relnamespace
@@ -119,9 +122,10 @@ async function replaceUniqueWithTenantScoped(
     );
 
     for (const row of indexesRes.rows) {
-        const cols: string[] = Array.isArray(row.cols) ? row.cols : [];
-        if (cols.join(',') === sortedTarget) {
+        const colsStr = String(row.cols || '').trim();
+        if (colsStr === sortedTarget) {
             await client.query(`DROP INDEX IF EXISTS public."${row.idxname}"`);
+            console.log(`   ↳ Dropped global UNIQUE index "${row.idxname}" on "${tableName}"`);
         }
     }
 
