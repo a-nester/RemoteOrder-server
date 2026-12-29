@@ -1,17 +1,10 @@
 import { Router, Response } from 'express';
-import { AuthRequest, userAuth, adminAuth } from '../middleware/auth.js';
+import { AuthRequest, userAuth, adminAuth, requireAdmin } from '../middleware/auth.js';
+import { checkPlanLimit } from '../middleware/subscriptionMiddleware.js';
 import pool from '../db.js';
 import bcrypt from 'bcryptjs';
 
 const router = Router();
-
-// Middleware to ensure user is admin
-const requireAdmin = (req: AuthRequest, res: Response, next: any) => {
-    if (!req.user || !req.user.role || req.user.role.toLowerCase() !== 'admin') {
-        return res.status(403).json({ error: 'Access denied: Requires admin' });
-    }
-    next();
-};
 
 // UPDATE own preferences
 router.put('/me/preferences', userAuth, async (req: AuthRequest, res: Response) => {
@@ -66,7 +59,7 @@ router.get('/', async (req: AuthRequest, res: Response) => {
 });
 
 // CREATE new user
-router.post('/', async (req: AuthRequest, res: Response) => {
+router.post('/', checkPlanLimit('users'), async (req: AuthRequest, res: Response) => {
     try {
         let { email, password, role, counterpartyId, organizationId, warehouseId, visibleWarehouses, visibleTerritories, visiblePriceTypes, permissions } = req.body as any;
         

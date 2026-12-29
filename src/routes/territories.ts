@@ -1,11 +1,12 @@
 import { Router, Request, Response } from 'express';
 import pool from '../db.js';
 import { adminAuth } from '../middleware/auth.js';
+import { requireFeature } from '../middleware/subscriptionMiddleware.js';
 
 const router = Router();
 
-// Require admin or manager auth for territories endpoints
-router.use(adminAuth);
+// Require admin or manager auth + territories feature
+router.use(adminAuth, requireFeature('territories'));
 
 // GET /api/territories
 router.get('/', async (req: Request, res: Response) => {

@@ -1,6 +1,7 @@
 import express from 'express';
 import pool from '../db.js';
 import { userAuth, requirePermission, AuthRequest } from '../middleware/auth.js';
+import { requireFeature } from '../middleware/subscriptionMiddleware.js';
 import { generateDocNumber } from '../utils/docNumberGenerator.js';
 import { InventoryService } from '../services/inventoryService.js';
 import { RealizationService } from '../services/realizationService.js';
@@ -181,7 +182,7 @@ router.post('/bulk-post', userAuth, async (req: AuthRequest, res) => {
 });
 
 // Get TTN presets (saved drivers, vehicles, and last accounting number for fast input)
-router.get('/ttn-presets', userAuth, async (req, res) => {
+router.get('/ttn-presets', userAuth, requireFeature('official_docs_ttn'), async (req, res) => {
     try {
         const [presetsRes, lastAccRes] = await Promise.all([
             pool.query(`
@@ -321,7 +322,7 @@ router.get('/:id', userAuth, async (req, res) => {
 });
 
 // Save Official VAT Invoice & TTN fields (allowed for both DRAFT and POSTED realizations)
-router.patch('/:id/official-docs', userAuth, async (req, res) => {
+router.patch('/:id/official-docs', userAuth, requireFeature('official_docs_ttn'), async (req, res) => {
     const { id } = req.params;
     const {
         accountingNumber,

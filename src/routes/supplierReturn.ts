@@ -1,10 +1,11 @@
 import { Router } from 'express';
 import { SupplierReturnController } from '../controllers/supplierReturnController.js';
 import { adminAuth } from '../middleware/auth.js';
+import { requireFeature } from '../middleware/subscriptionMiddleware.js';
 
 const router = Router();
 
-router.use(adminAuth);
+router.use(adminAuth, requireFeature('inventory_advanced'));
 
 router.get('/', SupplierReturnController.getAll);
 router.get('/:id', SupplierReturnController.getById);

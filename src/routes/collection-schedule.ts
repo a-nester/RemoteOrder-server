@@ -1,10 +1,11 @@
 import express from "express";
 import pool from "../db.js";
 import { adminAuth, AuthRequest } from "../middleware/auth.js";
+import { requireFeature } from "../middleware/subscriptionMiddleware.js";
 
 const router = express.Router();
 
-router.use(adminAuth as any);
+router.use(adminAuth as any, requireFeature('collection_planner') as any);
 
 // Get schedule items for the week (Strictly per user)
 router.get("/", async (req: AuthRequest, res) => {

@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { userAuth, requireAdmin, AuthRequest } from '../middleware/auth.js';
+import { requireFeature } from '../middleware/subscriptionMiddleware.js';
 import {
     DocumentRepostingService,
     repostingEvents,
@@ -8,8 +9,10 @@ import {
 
 const router = Router();
 
+router.use(userAuth, requireAdmin, requireFeature('inventory_advanced'));
+
 // Start Reposting Process (Admin only, scoped to current tenant)
-router.post('/', userAuth, requireAdmin, (req: Request, res: Response) => {
+router.post('/', (req: Request, res: Response) => {
     const user = (req as AuthRequest).user;
     const userId = user?.id;
     const tenantId = user?.tenantId || null;

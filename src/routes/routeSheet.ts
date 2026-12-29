@@ -1,9 +1,12 @@
 import express, { Response } from 'express';
 import pool from '../db.js';
 import { userAuth, AuthRequest } from '../middleware/auth.js';
+import { requireFeature } from '../middleware/subscriptionMiddleware.js';
 import { generateDocNumber } from '../utils/docNumberGenerator.js';
 
 const router = express.Router();
+
+router.use(userAuth, requireFeature('route_sheets'));
 
 // GET list of Route Sheets
 router.get('/', userAuth, async (req: AuthRequest, res: Response) => {

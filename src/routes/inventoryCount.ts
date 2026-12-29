@@ -1,11 +1,14 @@
 import express from 'express';
 import pool from '../db.js';
 import { userAuth, requirePermission, AuthRequest } from '../middleware/auth.js';
+import { requireFeature } from '../middleware/subscriptionMiddleware.js';
 import { generateDocNumber } from '../utils/docNumberGenerator.js';
 import { InventoryCountService } from '../services/inventoryCountService.js';
 import { AuditService } from '../services/auditService.js';
 
 const router = express.Router();
+
+router.use(userAuth, requireFeature('inventory_advanced'));
 
 // GET list of Inventory Count documents
 router.get('/', userAuth, async (req: AuthRequest, res) => {

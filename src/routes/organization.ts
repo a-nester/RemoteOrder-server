@@ -1,6 +1,7 @@
 import express from 'express';
 import pool from '../db.js';
 import { userAuth, requireAdmin } from '../middleware/auth.js';
+import { checkPlanLimit } from '../middleware/subscriptionMiddleware.js';
 
 const router = express.Router();
 
@@ -43,7 +44,7 @@ router.put('/set-default/:id', userAuth, requireAdmin, async (req, res) => {
 });
 
 // Create Organization (Admin only)
-router.post('/', userAuth, requireAdmin, async (req, res) => {
+router.post('/', userAuth, requireAdmin, checkPlanLimit('organizations'), async (req, res) => {
     const { name, fullDetails, salesTypes, categories, vatCostCoefficient, requisites } = req.body;
     try {
         const result = await pool.query(
@@ -155,7 +156,7 @@ router.get('/warehouses', userAuth, async (req, res) => {
 });
 
 // Create Warehouse (Admin only)
-router.post('/warehouses', userAuth, requireAdmin, async (req, res) => {
+router.post('/warehouses', userAuth, requireAdmin, checkPlanLimit('warehouses'), async (req, res) => {
     const { name, address, organizationId } = req.body;
     try {
         const result = await pool.query(

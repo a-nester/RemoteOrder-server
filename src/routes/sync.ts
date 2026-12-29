@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import pool from '../db.js';
 import { userAuth, AuthRequest } from '../middleware/auth.js';
+import { requireFeature } from '../middleware/subscriptionMiddleware.js';
 import { getJwtSecret } from '../utils/jwtSecret.js';
 import { runWithSystemContext, runWithTenantContext } from '../context/tenantContext.js';
 import jwt from 'jsonwebtoken';
@@ -22,7 +23,7 @@ const resolveAuthorizedUserId = (req: AuthRequest, requestedUserId?: unknown): s
 };
 
 // 📱 Endpoint для отримання всіх даних (pull from server)
-router.post('/sync/pull', userAuth, async (req: AuthRequest, res: Response) => {
+router.post('/sync/pull', userAuth, requireFeature('client_apps'), async (req: AuthRequest, res: Response) => {
   try {
     const { userId: requestedUserId, lastSync } = req.body || {};
     const userId = resolveAuthorizedUserId(req, requestedUserId);
@@ -208,7 +209,7 @@ router.get('/products', async (req: Request, res: Response) => {
 });
 
 // 📱 Endpoint для надсилання змін (push to server)
-router.post('/sync/push', userAuth, async (req: AuthRequest, res: Response) => {
+router.post('/sync/push', userAuth, requireFeature('client_apps'), async (req: AuthRequest, res: Response) => {
   try {
     const { userId: requestedUserId, changes } = req.body || {};
     const userId = resolveAuthorizedUserId(req, requestedUserId);
@@ -356,7 +357,7 @@ router.post('/sync/push', userAuth, async (req: AuthRequest, res: Response) => {
 });
 
 // 🔄 Full sync endpoint (atomic operation)
-router.post('/sync/full', userAuth, async (req: AuthRequest, res: Response) => {
+router.post('/sync/full', userAuth, requireFeature('client_apps'), async (req: AuthRequest, res: Response) => {
   const client = await pool.connect();
   try {
     const { userId: requestedUserId, lastSync, changes } = req.body || {};
@@ -444,7 +445,7 @@ router.post('/sync/full', userAuth, async (req: AuthRequest, res: Response) => {
 });
 
 // 📊 Get sync status
-router.get('/sync/status/:userId', userAuth, async (req: AuthRequest, res: Response) => {
+router.get('/sync/status/:userId', userAuth, requireFeature('client_apps'), async (req: AuthRequest, res: Response) => {
   try {
     const userId = resolveAuthorizedUserId(req, req.params.userId);
     if (!userId) {

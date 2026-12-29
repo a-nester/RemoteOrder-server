@@ -5,6 +5,7 @@ import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
 import { adminAuth, userAuth } from '../middleware/auth.js';
+import { checkPlanLimit } from '../middleware/subscriptionMiddleware.js';
 import { generateDocNumber } from '../utils/docNumberGenerator.js';
 import { getUserAllowedTerritories } from '../utils/userUtils.js';
 
@@ -52,7 +53,7 @@ const saveUploadedImagesToDB = async (files: any[]) => {
 };
 
 // ➕ Create Product
-router.post('/products', upload.array('photos', 5), async (req: Request, res: Response) => {
+router.post('/products', checkPlanLimit('products'), upload.array('photos', 5), async (req: Request, res: Response) => {
     try {
         const { name, officialName, unit, category, prices, inBox, barcode, packing, tara, weight } = req.body;
         const files = (req as any).files as any[] || [];

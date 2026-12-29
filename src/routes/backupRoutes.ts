@@ -1,11 +1,12 @@
 import { Router, Response } from 'express';
 import { adminAuth, requireAdmin, AuthRequest } from '../middleware/auth.js';
+import { requireFeature } from '../middleware/subscriptionMiddleware.js';
 import { BackupService } from '../services/backupService.js';
 
 const router = Router();
 
-// Require admin role for all backup endpoints (not managers)
-router.use(adminAuth as any, requireAdmin as any);
+// Require admin role + telegram_backups feature (super_admin bypasses feature check)
+router.use(adminAuth as any, requireAdmin as any, requireFeature('telegram_backups') as any);
 
 const resolveBackupTenantScope = (req: AuthRequest): string | null => {
   const role = String(req.user?.role || '').toLowerCase();

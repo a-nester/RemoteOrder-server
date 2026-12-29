@@ -4,6 +4,7 @@ import dotenv from 'dotenv';
 import pool from '../db.js';
 import { getJwtSecret } from '../utils/jwtSecret.js';
 import { runWithSystemContext, runWithTenantContext } from '../context/tenantContext.js';
+import { getTenantAccessState } from '../services/tenantAccessService.js';
 
 dotenv.config();
 
@@ -29,10 +30,8 @@ async function enrichDecodedUser(decoded: any): Promise<any> {
         const dbRes = await runWithSystemContext(() =>
             pool.query(
                 `SELECT u.role, u."warehouseId", u."counterpartyId", u."tenantId",
-                        u."visibleWarehouses", u."visibleTerritories", u."visiblePriceTypes", u.permissions,
-                        t.status as "tenantStatus", t.name as "tenantName", t.slug as "tenantSlug"
+                        u."visibleWarehouses", u."visibleTerritories", u."visiblePriceTypes", u.permissions
                  FROM "User" u
-                 LEFT JOIN "Tenant" t ON u."tenantId" = t.id
                  WHERE u.id = $1`,
                 [decoded.id]
             )
@@ -43,9 +42,6 @@ async function enrichDecodedUser(decoded: any): Promise<any> {
             decoded.warehouseId = row.warehouseId;
             decoded.counterpartyId = row.counterpartyId || null;
             decoded.tenantId = row.tenantId || decoded.tenantId || null;
-            decoded.tenantStatus = row.tenantStatus || 'ACTIVE';
-            decoded.tenantName = row.tenantName || null;
-            decoded.tenantSlug = row.tenantSlug || null;
             decoded.visibleWarehouses = row.visibleWarehouses || [];
             decoded.visibleTerritories = row.visibleTerritories || [];
             decoded.visiblePriceTypes = row.visiblePriceTypes || [];
@@ -57,6 +53,18 @@ async function enrichDecodedUser(decoded: any): Promise<any> {
         decoded.tenantId = await resolveDefaultTenantId();
     }
 
+    const accessState = await getTenantAccessState(decoded.tenantId);
+    if (accessState) {
+        decoded.tenantStatus = accessState.status;
+        decoded.tenantName = accessState.name;
+        decoded.tenantSlug = accessState.slug;
+        decoded.tenantFeatures = accessState.features;
+        decoded.tenantLimits = accessState.limits;
+        decoded.subscription = accessState.subscription;
+    } else {
+        decoded.tenantStatus = 'ACTIVE';
+    }
+
     if (decoded && decoded.warehouseId && !UUID_REGEX.test(String(decoded.warehouseId))) {
         decoded.warehouseId = null;
     }
@@ -66,6 +74,25 @@ async function enrichDecodedUser(decoded: any): Promise<any> {
     decoded.visiblePriceTypes = decoded.visiblePriceTypes || [];
     decoded.permissions = decoded.permissions || {};
     return decoded;
+}
+
+function sendSubscriptionBlockedResponse(res: Response, decoded: any) {
+    const sub = decoded.subscription;
+    const code = sub?.blockCode || 'TENANT_SUSPENDED';
+    const message =
+        sub?.blockMessage || 'Доступ організації призупинено. Перевірте статус підписки.';
+    return res.status(402).json({
+        code,
+        error: message,
+        subscription: sub || null,
+    });
+}
+
+function isUserBlockedBySubscription(decoded: any): boolean {
+    const role = String(decoded?.role || '').toLowerCase();
+    if (role === 'super_admin') return false;
+    if (decoded?.subscription?.isBlocked) return true;
+    return decoded?.tenantStatus === 'SUSPENDED' || decoded?.tenantStatus === 'EXPIRED';
 }
 
 export const adminAuth = async (req: AuthRequest, res: Response, next: NextFunction) => {
@@ -82,11 +109,8 @@ export const adminAuth = async (req: AuthRequest, res: Response, next: NextFunct
             const decoded = await enrichDecodedUser(jwt.verify(token, getJwtSecret()) as any);
             const role = String(decoded.role || '').toLowerCase();
 
-            if (role !== 'super_admin' && decoded.tenantStatus === 'SUSPENDED') {
-                return res.status(402).json({
-                    code: 'TENANT_SUSPENDED',
-                    error: 'Доступ організації призупинено. Перевірте статус підписки.',
-                });
+            if (isUserBlockedBySubscription(decoded)) {
+                return sendSubscriptionBlockedResponse(res, decoded);
             }
 
             if (role === 'admin' || role === 'manager' || role === 'super_admin') {
@@ -110,9 +134,13 @@ export const adminAuth = async (req: AuthRequest, res: Response, next: NextFunct
     const secret = req.headers['x-admin-secret'];
     if (secret && ADMIN_SECRET && secret === ADMIN_SECRET) {
         const defaultTenantId = await resolveDefaultTenantId();
+        const accessState = await getTenantAccessState(defaultTenantId);
         req.user = {
             role: 'admin',
             tenantId: defaultTenantId,
+            tenantFeatures: accessState?.features,
+            tenantLimits: accessState?.limits,
+            subscription: accessState?.subscription,
             warehouseId: null,
             visibleWarehouses: [],
             permissions: {},
@@ -126,43 +154,44 @@ export const adminAuth = async (req: AuthRequest, res: Response, next: NextFunct
     return res.status(403).json({ error: 'Access denied. Valid token or admin secret required.' });
 };
 
-export const userAuth = async (req: AuthRequest, res: Response, next: NextFunction) => {
-    let token: string | undefined = '';
-    const authHeader = req.headers.authorization;
+const createUserAuth = (options: { allowSuspended: boolean }) => {
+    return async (req: AuthRequest, res: Response, next: NextFunction) => {
+        let token: string | undefined = '';
+        const authHeader = req.headers.authorization;
 
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-        token = authHeader.split(' ')[1];
-    } else if (req.query.token && typeof req.query.token === 'string') {
-        token = req.query.token;
-    }
-
-    if (!token) return res.status(401).json({ error: 'Token missing or Authorization header required' });
-
-    try {
-        const decoded = await enrichDecodedUser(jwt.verify(token, getJwtSecret()) as any);
-        const role = String(decoded.role || '').toLowerCase();
-
-        if (role !== 'super_admin' && decoded.tenantStatus === 'SUSPENDED') {
-            return res.status(402).json({
-                code: 'TENANT_SUSPENDED',
-                error: 'Доступ організації призупинено. Перевірте статус підписки.',
-            });
+        if (authHeader && authHeader.startsWith('Bearer ')) {
+            token = authHeader.split(' ')[1];
+        } else if (req.query.token && typeof req.query.token === 'string') {
+            token = req.query.token;
         }
 
-        req.user = decoded;
-        return runWithTenantContext(
-            {
-                tenantId: decoded.tenantId || null,
-                bypassRls: false,
-                userId: decoded.id ?? null,
-                role: decoded.role ?? null,
-            },
-            () => next()
-        );
-    } catch (e) {
-        return res.status(401).json({ error: 'Invalid token' });
-    }
+        if (!token) return res.status(401).json({ error: 'Token missing or Authorization header required' });
+
+        try {
+            const decoded = await enrichDecodedUser(jwt.verify(token, getJwtSecret()) as any);
+
+            if (!options.allowSuspended && isUserBlockedBySubscription(decoded)) {
+                return sendSubscriptionBlockedResponse(res, decoded);
+            }
+
+            req.user = decoded;
+            return runWithTenantContext(
+                {
+                    tenantId: decoded.tenantId || null,
+                    bypassRls: false,
+                    userId: decoded.id ?? null,
+                    role: decoded.role ?? null,
+                },
+                () => next()
+            );
+        } catch (e) {
+            return res.status(401).json({ error: 'Invalid token' });
+        }
+    };
 };
+
+export const userAuth = createUserAuth({ allowSuspended: false });
+export const userAuthAllowSuspended = createUserAuth({ allowSuspended: true });
 
 export const requireAdmin = (req: AuthRequest, res: Response, next: NextFunction) => {
     if (!req.user) {

@@ -1,5 +1,6 @@
 import { Router, Response, NextFunction } from 'express';
 import { adminAuth, userAuth, AuthRequest } from '../middleware/auth.js';
+import { isFeatureEnabledForRequest, requireFeature } from '../middleware/subscriptionMiddleware.js';
 import {
     getAllClientPriceDocuments,
     getClientPriceDocumentById,
@@ -41,9 +42,15 @@ const discountsAuth = async (req: AuthRequest, res: Response, next: NextFunction
     });
 };
 
-router.get('/discounts/:counterpartyId', discountsAuth, getActiveClientDiscounts);
+router.get('/discounts/:counterpartyId', discountsAuth, async (req: AuthRequest, res: Response) => {
+    const enabled = await isFeatureEnabledForRequest(req, 'client_pricing');
+    if (!enabled) {
+        return res.json([]);
+    }
+    return getActiveClientDiscounts(req, res);
+});
 
-router.use(adminAuth);
+router.use(adminAuth, requireFeature('client_pricing'));
 
 router.get('/', getAllClientPriceDocuments);
 router.get('/prepare-items', prepareClientPriceDocumentItems);

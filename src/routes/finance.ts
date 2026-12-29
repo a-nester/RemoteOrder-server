@@ -1,9 +1,12 @@
 import express from 'express';
 import pool from '../db.js';
 import { userAuth, AuthRequest } from '../middleware/auth.js';
+import { requireFeature } from '../middleware/subscriptionMiddleware.js';
 import { generateDocNumber } from '../utils/docNumberGenerator.js';
 
 const router = express.Router();
+
+router.use(userAuth, requireFeature('finance'));
 
 // ==========================================
 // CASHBOXES

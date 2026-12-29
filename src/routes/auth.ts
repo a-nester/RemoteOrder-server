@@ -4,29 +4,19 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import dotenv from 'dotenv';
 import { getJwtSecret } from '../utils/jwtSecret.js';
-import { userAuth, AuthRequest } from '../middleware/auth.js';
+import { userAuthAllowSuspended, AuthRequest } from '../middleware/auth.js';
 import { runWithSystemContext, runWithTenantContext } from '../context/tenantContext.js';
-import { ALL_FEATURES, FeatureKey } from '../constants/features.js';
+import { FEATURE_CATALOG } from '../constants/features.js';
+import {
+    computeEffectiveFeatures,
+    computeEffectiveLimits,
+    evaluateSubscriptionAccess,
+    getTenantAccessState,
+} from '../services/tenantAccessService.js';
 
 dotenv.config();
 
 const router = Router();
-
-function computeEffectiveFeatures(
-    planFeatures: unknown,
-    featureOverrides: unknown
-): FeatureKey[] {
-    const enabled = new Set<string>(
-        Array.isArray(planFeatures) ? planFeatures.map(String) : [...ALL_FEATURES]
-    );
-    if (featureOverrides && typeof featureOverrides === 'object' && !Array.isArray(featureOverrides)) {
-        for (const [key, val] of Object.entries(featureOverrides as Record<string, unknown>)) {
-            if (val === true) enabled.add(key);
-            if (val === false) enabled.delete(key);
-        }
-    }
-    return ALL_FEATURES.filter((f) => enabled.has(f));
-}
 
 function parseDeviceAndRegion(uaStr: string, ip: string) {
     let device = 'Невідомий пристрій';
@@ -74,6 +64,15 @@ function parseDeviceAndRegion(uaStr: string, ip: string) {
     return { device, region };
 }
 
+function isClientAppRequest(req: Request): boolean {
+    const clientType = String(req.headers['x-client-type'] || req.body?.clientType || '').toLowerCase();
+    if (clientType === 'mobile' || clientType === 'desktop') {
+        return true;
+    }
+    const ua = String(req.headers['user-agent'] || '').toLowerCase();
+    return ua.includes('expo') || ua.includes('electron') || ua.includes('tauri');
+}
+
 // Login Route (supports multi-tenant email lookup for Web, Desktop, and Mobile)
 router.post('/login', async (req: Request, res: Response) => {
     try {
@@ -97,10 +96,20 @@ router.post('/login', async (req: Request, res: Response) => {
                        p.code as "planCode",
                        p.name as "planName",
                        p.features as "planFeatures",
-                       p.limits as "planLimits"
+                       p.limits as "planLimits",
+                       s.status as "subscriptionStatus",
+                       s."trialEndsAt",
+                       s."currentPeriodEnd"
                 FROM "User" u
                 LEFT JOIN "Tenant" t ON u."tenantId" = t.id
                 LEFT JOIN "Plan" p ON t."planId" = p.id
+                LEFT JOIN LATERAL (
+                    SELECT status, "trialEndsAt", "currentPeriodEnd"
+                    FROM "Subscription"
+                    WHERE "tenantId" = t.id
+                    ORDER BY "createdAt" DESC
+                    LIMIT 1
+                ) s ON TRUE
                 WHERE LOWER(u.email) = LOWER($1)
             `;
             if (requestedTenantId) {
@@ -146,10 +155,36 @@ router.post('/login', async (req: Request, res: Response) => {
         const user = matchedUsers[0];
         const role = String(user.role || '').toLowerCase();
 
-        if (role !== 'super_admin' && user.tenantStatus === 'SUSPENDED') {
+        const effectiveFeatures = computeEffectiveFeatures(user.planFeatures, user.tenantFeatureOverrides);
+        const effectiveLimits = computeEffectiveLimits(user.planLimits, user.tenantLimitOverrides);
+        const subscription = evaluateSubscriptionAccess({
+            tenantStatus: user.tenantStatus,
+            subscriptionStatus: user.subscriptionStatus,
+            trialEndsAt: user.trialEndsAt,
+            currentPeriodEnd: user.currentPeriodEnd,
+        });
+
+        if (role !== 'super_admin' && subscription.isBlocked) {
             return res.status(402).json({
-                code: 'TENANT_SUSPENDED',
-                error: 'Доступ організації призупинено. Зверніться до адміністратора або поновіть підписку.',
+                code: subscription.blockCode || 'TENANT_SUSPENDED',
+                error:
+                    subscription.blockMessage ||
+                    'Доступ організації призупинено. Зверніться до адміністратора або поновіть підписку.',
+                subscription,
+            });
+        }
+
+        // Enforce client_apps module for Mobile / Desktop clients (and client-role mobile buyers)
+        if (
+            role !== 'super_admin' &&
+            (isClientAppRequest(req) || role === 'client') &&
+            !effectiveFeatures.includes('client_apps')
+        ) {
+            return res.status(403).json({
+                code: 'FEATURE_DISABLED',
+                feature: 'client_apps',
+                featureName: FEATURE_CATALOG.client_apps.name,
+                error: `Модуль «${FEATURE_CATALOG.client_apps.name}» не підключений у вашому тарифному плані.`,
             });
         }
 
@@ -180,12 +215,6 @@ router.post('/login', async (req: Request, res: Response) => {
             );
         }
 
-        const effectiveFeatures = computeEffectiveFeatures(user.planFeatures, user.tenantFeatureOverrides);
-        const effectiveLimits = {
-            ...(user.planLimits && typeof user.planLimits === 'object' ? user.planLimits : {}),
-            ...(user.tenantLimitOverrides && typeof user.tenantLimitOverrides === 'object' ? user.tenantLimitOverrides : {}),
-        };
-
         const token = jwt.sign(
             {
                 id: user.id,
@@ -208,6 +237,8 @@ router.post('/login', async (req: Request, res: Response) => {
                 warehouseId: user.warehouseId,
                 counterpartyId: user.counterpartyId || null,
                 visibleWarehouses: user.visibleWarehouses || [],
+                visibleTerritories: user.visibleTerritories || [],
+                visiblePriceTypes: user.visiblePriceTypes || [],
                 preferences: user.preferences,
                 permissions: user.permissions,
             },
@@ -216,11 +247,12 @@ router.post('/login', async (req: Request, res: Response) => {
                       id: user.tenantId,
                       name: user.tenantName,
                       slug: user.tenantSlug,
-                      status: user.tenantStatus || 'ACTIVE',
+                      status: subscription.isBlocked ? subscription.status : user.tenantStatus || 'ACTIVE',
                       planCode: user.planCode || 'pro',
                       planName: user.planName || 'Про / Дистрибуція',
                       features: effectiveFeatures,
                       limits: effectiveLimits,
+                      subscription,
                   }
                 : null,
         });
@@ -231,79 +263,57 @@ router.post('/login', async (req: Request, res: Response) => {
 });
 
 // Get current authenticated user + tenant + active features & limits (Web, Desktop, Mobile)
-router.get('/me', userAuth, async (req: AuthRequest, res: Response) => {
+// Uses userAuthAllowSuspended so clients can inspect subscription lock state cleanly.
+router.get('/me', userAuthAllowSuspended, async (req: AuthRequest, res: Response) => {
     try {
         const authUser = req.user;
         if (!authUser?.id) {
             return res.status(401).json({ error: 'Unauthorized' });
         }
 
-        const data = await runWithSystemContext(async () => {
+        const userRow = await runWithSystemContext(async () => {
             const result = await pool.query(
-                `SELECT u.id, u.email, u.role, u."tenantId", u."warehouseId", u."counterpartyId",
-                        u."visibleWarehouses", u."visibleTerritories", u."visiblePriceTypes",
-                        u.preferences, u.permissions,
-                        t.name as "tenantName", t.slug as "tenantSlug", t.status as "tenantStatus",
-                        t."featureOverrides" as "tenantFeatureOverrides",
-                        t."limitOverrides" as "tenantLimitOverrides",
-                        p.code as "planCode", p.name as "planName",
-                        p.features as "planFeatures", p.limits as "planLimits",
-                        s.status as "subscriptionStatus", s."trialEndsAt", s."currentPeriodEnd"
-                 FROM "User" u
-                 LEFT JOIN "Tenant" t ON u."tenantId" = t.id
-                 LEFT JOIN "Plan" p ON t."planId" = p.id
-                 LEFT JOIN LATERAL (
-                     SELECT status, "trialEndsAt", "currentPeriodEnd"
-                     FROM "Subscription"
-                     WHERE "tenantId" = t.id
-                     ORDER BY "createdAt" DESC
-                     LIMIT 1
-                 ) s ON TRUE
-                 WHERE u.id = $1`,
+                `SELECT id, email, role, "tenantId", "warehouseId", "counterpartyId",
+                        "visibleWarehouses", "visibleTerritories", "visiblePriceTypes",
+                        preferences, permissions
+                 FROM "User"
+                 WHERE id = $1`,
                 [authUser.id]
             );
             return result.rows[0] || null;
         });
 
-        if (!data) {
+        if (!userRow) {
             return res.status(404).json({ error: 'User not found' });
         }
 
-        const effectiveFeatures = computeEffectiveFeatures(data.planFeatures, data.tenantFeatureOverrides);
-        const effectiveLimits = {
-            ...(data.planLimits && typeof data.planLimits === 'object' ? data.planLimits : {}),
-            ...(data.tenantLimitOverrides && typeof data.tenantLimitOverrides === 'object' ? data.tenantLimitOverrides : {}),
-        };
+        const accessState = await getTenantAccessState(userRow.tenantId, { skipCache: true });
 
         res.json({
             user: {
-                id: data.id,
-                email: data.email,
-                role: data.role,
-                tenantId: data.tenantId,
-                warehouseId: data.warehouseId,
-                counterpartyId: data.counterpartyId || null,
-                visibleWarehouses: data.visibleWarehouses || [],
-                visibleTerritories: data.visibleTerritories || [],
-                visiblePriceTypes: data.visiblePriceTypes || [],
-                preferences: data.preferences || {},
-                permissions: data.permissions || {},
+                id: userRow.id,
+                email: userRow.email,
+                role: userRow.role,
+                tenantId: userRow.tenantId,
+                warehouseId: userRow.warehouseId,
+                counterpartyId: userRow.counterpartyId || null,
+                visibleWarehouses: userRow.visibleWarehouses || [],
+                visibleTerritories: userRow.visibleTerritories || [],
+                visiblePriceTypes: userRow.visiblePriceTypes || [],
+                preferences: userRow.preferences || {},
+                permissions: userRow.permissions || {},
             },
-            tenant: data.tenantId
+            tenant: accessState
                 ? {
-                      id: data.tenantId,
-                      name: data.tenantName,
-                      slug: data.tenantSlug,
-                      status: data.tenantStatus || 'ACTIVE',
-                      planCode: data.planCode || 'pro',
-                      planName: data.planName || 'Про / Дистрибуція',
-                      features: effectiveFeatures,
-                      limits: effectiveLimits,
-                      subscription: {
-                          status: data.subscriptionStatus || data.tenantStatus || 'ACTIVE',
-                          trialEndsAt: data.trialEndsAt || null,
-                          currentPeriodEnd: data.currentPeriodEnd || null,
-                      },
+                      id: accessState.tenantId,
+                      name: accessState.name,
+                      slug: accessState.slug,
+                      status: accessState.status,
+                      planCode: accessState.planCode,
+                      planName: accessState.planName,
+                      features: accessState.features,
+                      limits: accessState.limits,
+                      subscription: accessState.subscription,
                   }
                 : null,
         });

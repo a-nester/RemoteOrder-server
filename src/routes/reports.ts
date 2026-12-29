@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import pool from '../db.js';
 import { userAuth, AuthRequest } from '../middleware/auth.js';
+import { requireFeature } from '../middleware/subscriptionMiddleware.js';
 
 const router = Router();
 
@@ -1017,7 +1018,7 @@ router.get('/sales/by-product', async (req: Request, res: Response) => {
 // ==========================================
 
 // GET /api/reports/reconciliation (Акт звірки)
-router.get('/reconciliation', async (req: Request, res: Response) => {
+router.get('/reconciliation', requireFeature('finance'), async (req: Request, res: Response) => {
     try {
         const { counterpartyId, groupId, dateFrom, dateTo } = req.query;
         if (!counterpartyId && !groupId) {
@@ -1229,7 +1230,7 @@ router.get('/reconciliation', async (req: Request, res: Response) => {
 });
 
 // GET /api/reports/cashflow (Рух коштів)
-router.get('/cashflow', async (req: Request, res: Response) => {
+router.get('/cashflow', requireFeature('finance'), async (req: Request, res: Response) => {
     try {
         const { cashboxId, dateFrom, dateTo } = req.query;
         let params: any[] = [];

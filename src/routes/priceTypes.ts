@@ -1,6 +1,8 @@
 import { Router, Request, Response } from 'express';
 import pool from '../db.js';
-import { adminAuth } from '../middleware/auth.js';
+import { adminAuth, AuthRequest } from '../middleware/auth.js';
+import { isFeatureEnabledForRequest, requireFeature } from '../middleware/subscriptionMiddleware.js';
+import { FEATURE_CATALOG } from '../constants/features.js';
 import { getUserAllowedPriceTypes } from '../utils/userUtils.js';
 
 const router = Router();
@@ -38,6 +40,15 @@ router.post('/price-types', async (req: Request, res: Response) => {
             return res.status(400).json({ error: 'Name and slug are required' });
         }
 
+        if (Boolean(isVat) && !(await isFeatureEnabledForRequest(req as AuthRequest, 'vat_accounting'))) {
+            return res.status(403).json({
+                code: 'FEATURE_DISABLED',
+                feature: 'vat_accounting',
+                featureName: FEATURE_CATALOG.vat_accounting.name,
+                error: `Модуль «${FEATURE_CATALOG.vat_accounting.name}» не підключений у вашому тарифному плані.`,
+            });
+        }
+
         const result = await pool.query(
             `INSERT INTO "PriceType" ("name", "slug", "currency", "isVat") VALUES ($1, $2, $3, $4) RETURNING *`,
             [name, slug, currency || 'UAH', Boolean(isVat)]
@@ -57,6 +68,15 @@ router.put('/price-types/:id', async (req: Request, res: Response) => {
     try {
         const { id } = req.params;
         const { name, slug, currency, isVat } = req.body;
+
+        if (isVat === true && !(await isFeatureEnabledForRequest(req as AuthRequest, 'vat_accounting'))) {
+            return res.status(403).json({
+                code: 'FEATURE_DISABLED',
+                feature: 'vat_accounting',
+                featureName: FEATURE_CATALOG.vat_accounting.name,
+                error: `Модуль «${FEATURE_CATALOG.vat_accounting.name}» не підключений у вашому тарифному плані.`,
+            });
+        }
 
         const result = await pool.query(
             `UPDATE "PriceType" 
@@ -82,7 +102,7 @@ router.put('/price-types/:id', async (req: Request, res: Response) => {
 });
 
 // 🔄 One-time conversion of existing prices for a VAT price type from gross (with VAT) to net (without VAT: ÷ 1.2)
-router.post('/price-types/:id/convert-to-net-vat', async (req: Request, res: Response) => {
+router.post('/price-types/:id/convert-to-net-vat', requireFeature('vat_accounting'), async (req: Request, res: Response) => {
     const { id } = req.params;
     const { force } = req.body || {};
     const client = await pool.connect();
