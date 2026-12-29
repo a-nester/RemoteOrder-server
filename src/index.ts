@@ -29,8 +29,10 @@ import stockTransferRoutes from './routes/stockTransfer.js';
 import clientPriceDocumentRoutes from './routes/clientPriceDocumentRoutes.js';
 import backupRoutes from './routes/backupRoutes.js';
 import routeSheetRoutes from './routes/routeSheet.js';
+import superAdminRoutes from './routes/superAdmin.js';
 
 import { BackupService } from './services/backupService.js';
+import { SuperAdminService } from './services/superAdminService.js';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -119,6 +121,7 @@ app.use('/api/territories', territoryRoutes);
 app.use('/api/inventory-count', inventoryCountRoutes);
 app.use('/api/stock-transfers', stockTransferRoutes);
 app.use('/api/route-sheets', routeSheetRoutes);
+app.use('/api/super-admin', superAdminRoutes);
 
 // Health check
 app.get('/health', (req, res) => {
@@ -267,6 +270,8 @@ const start = async () => {
         await addMultitenancyAndRlsMigration();
       }
     );
+
+    await SuperAdminService.ensureSuperAdminFromEnv();
 
     app.listen(Number(PORT), '0.0.0.0', () => {
       console.log(`🚀 Server is running on port ${PORT}`);
