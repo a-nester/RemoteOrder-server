@@ -555,12 +555,12 @@ export class SuperAdminService {
                 [`telegram:${tenantId}`, tenantId]
             );
 
-            // 6. Create Tenant Admin user
+            // 6. Create Tenant Admin user (note: legacy User.organizationId column is INTEGER and unused; leave NULL)
             const userRes = await client.query(
-                `INSERT INTO "User" ("email", "password", "role", "organizationId", "warehouseId", "visibleWarehouses", "visibleTerritories", "visiblePriceTypes", "preferences", "permissions", "tenantId")
-                 VALUES ($1, $2, 'admin', $3, $4, '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, $5)
+                `INSERT INTO "User" ("email", "password", "role", "warehouseId", "visibleWarehouses", "visibleTerritories", "visiblePriceTypes", "preferences", "permissions", "tenantId")
+                 VALUES ($1, $2, 'admin', $3, '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, $4)
                  RETURNING id, email, role`,
-                [cleanEmail, hashedPassword, orgId, warehouseId, tenantId]
+                [cleanEmail, hashedPassword, warehouseId, tenantId]
             );
 
             await client.query('COMMIT');

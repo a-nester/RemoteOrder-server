@@ -71,6 +71,9 @@ router.post('/', checkPlanLimit('users'), async (req: AuthRequest, res: Response
         if (warehouseId && !uuidRegex.test(warehouseId)) {
             warehouseId = null;
         }
+        if (organizationId !== undefined && organizationId !== null && !/^\d+$/.test(String(organizationId))) {
+            organizationId = null;
+        }
 
         // Check if exists
         const exists = await pool.query('SELECT id FROM "User" WHERE email = $1', [email]);
@@ -107,6 +110,9 @@ router.put('/:id', async (req: AuthRequest, res: Response) => {
         const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
         if (warehouseId && !uuidRegex.test(warehouseId)) {
             warehouseId = null;
+        }
+        if (organizationId !== undefined && organizationId !== null && !/^\d+$/.test(String(organizationId))) {
+            organizationId = null;
         }
 
         let hashedPassword: string | undefined;
